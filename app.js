@@ -1,44 +1,22 @@
 import { initializeApp } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-app.js";
-import { getDatabase, ref, push, set, onValue, update, serverTimestamp }
+import { getDatabase, ref, onValue, update }
   from "https://www.gstatic.com/firebasejs/10.14.1/firebase-database.js";
 
+// ============ FIREBASE ============
 const firebaseConfig = {
-  apiKey: "...",
-  authDomain: "order-now-f9629.firebaseapp.com",
-  databaseURL: "https://order-now-f9629-default-rtdb.europe-west1.firebasedatabase.app",
   projectId: "order-now-f9629",
-  appId: "..."
+  databaseURL: "https://order-now-f9629-default-rtdb.europe-west1.firebasedatabase.app"
 };
+const db = getDatabase(initializeApp(firebaseConfig));
+const storeRef = ref(db, "store");
 
-const app = initializeApp(firebaseConfig);
-const db = getDatabase(app);
+const COLS = ["customers", "sessions", "orders", "notifications"];
+const byNewest = (a, b) => (b.createdAt || "").localeCompare(a.createdAt || "");
 
-// إرسال طلب جديد
-export function sendOrder(table, items, total) {
-  return push(ref(db, "orders"), {
-    table,
-    items,            // مثال: [{name:"Pizza", qty:2, price:12}]
-    total,
-    status: "new",
-    createdAt: serverTimestamp()
-  });
-}
-
-// الكوزينة / الكاشي يسمعو للطلبات مباشرة
-export function listenOrders(callback) {
-  onValue(ref(db, "orders"), snap => callback(snap.val() || {}));
-}
-
-// تغيير الحالة
-export function setStatus(orderId, status) {
-  return update(ref(db, `orders/${orderId}`), { status });
-}
-const STORE_KEY = 'order_now_vanilla_store_v1';
+// ============ LOCAL (per-device) KEYS ============
 const LOCAL_SESSION_KEY = 'order_now_session_id';
 const LOCAL_CUSTOMER_KEY = 'order_now_customer_id';
 const LOCAL_STAFF_KEY = 'order_now_staff_mode';
-
-const channel = 'BroadcastChannel' in window ? new BroadcastChannel('order_now_sync') : null;
 
 const MENU_ITEMS = [
   { id: 'citrus-mint-spritz', name: 'Citrus & Mint Spritz', category: 'Drinks', desc: 'Blood orange, pressed lime, fresh mint.', price: 12.0, pointsCost: 210, pointsReward: 24 },
@@ -87,19 +65,36 @@ function seedStore() {
   };
 }
 
+// ============ STORE (synced with Firebase) ============
 function loadStore() {
-  try {
-    const raw = localStorage.getItem(STORE_KEY);
-    if (raw) return JSON.parse(raw);
-  } catch {}
-  const initial = seedStore();
-  localStorage.setItem(STORE_KEY, JSON.stringify(initial));
-  return initial;
+  return seedStore(); // valeur initiale seulement, Firebase la remplace aussitôt
 }
 
-function saveStore(store, eventPayload = null) {
-  localStorage.setItem(STORE_KEY, JSON.stringify(store));
-  if (channel) channel.postMessage({ type: 'sync', eventPayload });
+function saveStore(s) {
+  const up = {};
+  COLS.forEach((col) => s[col].forEach((item) => {
+    up[`${col}/${item.id}`] = JSON.parse(JSON.stringify(item));
+  }));
+  update(storeRef, up).catch((err) => {
+    console.error('Firebase error:', err);
+    alert('Sync error: ' + err.message);
+  });
+}
+
+function fromDb(val) {
+  const out = {};
+  COLS.forEach((col) => { out[col] = Object.values((val && val[col]) || {}); });
+  out.customers.forEach((c) => {
+    c.history = Object.values(c.history || {});
+    c.vouchers = Object.values(c.vouchers || {});
+    c.history.sort(byNewest);
+  });
+  out.customers.sort((a, b) => (a.name || '').localeCompare(b.name || ''));
+  out.orders.forEach((o) => { o.items = Object.values(o.items || {}); });
+  out.orders.sort(byNewest);
+  out.sessions.sort(byNewest);
+  out.notifications.sort((a, b) => (b.sentAt || '').localeCompare(a.sentAt || ''));
+  return out;
 }
 
 let store = loadStore();
@@ -133,24 +128,41 @@ function notifyBanner(title, body, showWalletBtn = false) {
   }
 }
 
-function handleExternalSync(eventPayload) {
-  store = loadStore();
-  const activeSess = getActiveSession();
-  const activeCust = getActiveCustomer();
-  if (eventPayload && !isStaffMode) {
-    if (eventPayload.type === 'verified' && activeSess && eventPayload.sessionId === activeSess.id) {
-      notifyBanner(`Table ${String(activeSess.tableNumber).padStart(2, '0')} Verified`, 'Your server confirmed your table. Menu is unlocked!');
+// ============ LIVE SYNC ============
+let firstLoad = true;
+onValue(storeRef, (snap) => {
+  const val = snap.val();
+  if (!val || !val.customers) { saveStore(seedStore()); return; }
+
+  const prev = store;
+  store = fromDb(val);
+
+  if (!isStaffMode && !firstLoad) {
+    const sess = getActiveSession();
+    const before = sess && prev.sessions.find((s) => s.id === sess.id);
+    if (sess && before && before.status !== 'verified' && sess.status === 'verified') {
+      notifyBanner(`Table ${String(sess.tableNumber).padStart(2, '0')} Verified`, 'Your server confirmed your table. Menu is unlocked!');
     }
-    if (eventPayload.type === 'notif' && activeCust && eventPayload.customerIds.includes(activeCust.id)) {
-      notifyBanner('Order Now misses you', eventPayload.message, true);
+    const cust = getActiveCustomer();
+    if (cust) {
+      const known = new Set(prev.notifications.map((n) => n.id));
+      store.notifications
+        .filter((n) => n.customerId === cust.id && !known.has(n.id))
+        .forEach((n) => notifyBanner(n.title, n.message, true));
     }
   }
+  firstLoad = false;
+
+  // ما نعاودوش render كان المستخدم يكتب في input
+  const a = document.activeElement;
+  const typingRetention = a && a.id === 'ret-msg';
+  const form = document.getElementById('checkin-form');
+  const typingCheckin = form && ((document.getElementById('in-name')?.value) || (document.getElementById('in-phone')?.value));
+  if (typingRetention || typingCheckin) return;
   render();
-}
+});
 
-if (channel) channel.onmessage = (e) => handleExternalSync(e.data.eventPayload);
-window.addEventListener('storage', (e) => { if (e.key === STORE_KEY) handleExternalSync(null); });
-
+// ============ HEADER ============
 function renderHeader() {
   const nav = document.getElementById('top-nav');
   const mNav = document.getElementById('mobile-nav');
@@ -196,6 +208,7 @@ function renderHeader() {
   });
 }
 
+// ============ GUEST VIEW ============
 function renderGuestView(root) {
   const sess = getActiveSession();
   const cust = getActiveCustomer();
@@ -514,6 +527,7 @@ function addCartItem(itemId, redeemedWithPoints) {
   render();
 }
 
+// ============ WALLET VIEW ============
 function renderWalletView(root) {
   const cust = getActiveCustomer();
   const sess = getActiveSession();
@@ -652,6 +666,7 @@ function renderWalletView(root) {
   });
 }
 
+// ============ STAFF VIEW ============
 function renderStaffView(root) {
   const pending = store.sessions.filter((s) => s.status === 'pending_verification');
   const verified = store.sessions.filter((s) => s.status === 'verified');
@@ -774,7 +789,7 @@ function renderStaffView(root) {
           cust.tier = computeTier(cust.visitsCount, cust.lifetimePoints);
           cust.history.unshift({ id: uid('h'), type: 'earned', points: rates.visitBonus, description: `Table #${sess.tableNumber} Verified Visit (#${cust.visitsCount})`, createdAt: new Date().toISOString() });
         }
-        saveStore(store, { type: 'verified', sessionId: sess.id });
+        saveStore(store);
         render();
       };
     });
@@ -802,13 +817,11 @@ function renderStaffView(root) {
     document.getElementById('auto-check-btn').onclick = () => {
       const msg = msgInput.value.trim() || 'Would you like to visit us today?';
       const due = store.customers.filter((c) => daysSince(c.lastVisitAt) >= 4);
-      const ids = [];
       for (const c of due) {
         store.notifications.unshift({ id: uid('n'), customerId: c.id, title: 'Order Now misses you', message: `${msg} (${c.points} pts ready)`, sentAt: new Date().toISOString() });
         c.lastNotifiedAt = new Date().toISOString();
-        ids.push(c.id);
       }
-      saveStore(store, { type: 'notif', customerIds: ids, message: msg });
+      saveStore(store);
       render();
     };
     document.querySelectorAll('[data-sim4d]').forEach((b) => {
@@ -823,7 +836,7 @@ function renderStaffView(root) {
         const c = store.customers.find((x) => x.id === b.dataset.sendNotif);
         if (c) {
           store.notifications.unshift({ id: uid('n'), customerId: c.id, title: 'Order Now misses you', message: msg, sentAt: new Date().toISOString() });
-          saveStore(store, { type: 'notif', customerIds: [c.id], message: msg });
+          saveStore(store);
           render();
         }
       };
@@ -863,6 +876,7 @@ function openQrModal() {
   modal.classList.remove('hidden');
 }
 
+// ============ RENDER / INIT ============
 function render() {
   renderHeader();
   const root = document.getElementById('app-root');
@@ -889,5 +903,5 @@ document.getElementById('brand-link').onclick = (e) => {
   else customerTab = 'guest';
   render();
 };
-
+ 
 render();
