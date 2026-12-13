@@ -3,9 +3,8 @@
 // كل مطعم عندو بياناتو في:  stores/<rid>/...
 // قائمة المطاعم (للـ Platform Owner) في:  directory/restaurants/<rid>
 
-import { initializeApp } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-app.js";
-import { getDatabase, ref, onValue, update, set }
-  from "https://www.gstatic.com/firebasejs/10.14.1/firebase-database.js";
+const APP_URL = 'https://www.gstatic.com/firebasejs/10.14.1/firebase-app.js';
+const DB_URL = 'https://www.gstatic.com/firebasejs/10.14.1/firebase-database.js';
 
 // ======================================================================
 // الإعدادات
@@ -106,6 +105,8 @@ function fromDb(val) {
 }
 
 async function main() {
+  const { initializeApp } = await import(APP_URL);
+  const { getDatabase, ref, onValue, update, set } = await import(DB_URL);
   const cfg = Object.fromEntries(Object.entries(FIREBASE_CONFIG).filter(([, v]) => v));
   const firebaseApp = initializeApp(cfg);
   const db = getDatabase(firebaseApp);
@@ -221,11 +222,13 @@ async function main() {
     });
   });
 
-  const first = await Promise.race([
-    firstSnap,
-    new Promise((r) => setTimeout(() => { timedOut = true; r(TIMEOUT); }, 6000)),
+  const [first] = await Promise.all([
+    Promise.race([
+      firstSnap,
+      new Promise((r) => setTimeout(() => { timedOut = true; r(TIMEOUT); }, 5000)),
+    ]),
+    Promise.race([infoReady, new Promise((r) => setTimeout(r, 5000))]),
   ]);
-  await Promise.race([infoReady, new Promise((r) => setTimeout(r, 6000))]);
 
   if (first === TIMEOUT) {
     // ما فماش انترنت: نخليو الداتا المحلية كيف ما هي
@@ -281,8 +284,24 @@ async function main() {
   await import('./app.js');
 }
 
-if (!isPlatform && !rid) {
-  await import('./app.js');
-} else {
-  await main();
+function showFatal(e) {
+  console.error(e);
+  const t = document.querySelector('.splash-loading-text');
+  if (t) {
+    t.textContent = 'Error: ' + ((e && e.message) || e);
+    t.style.color = '#b91c1c';
+    t.style.maxWidth = '320px';
+  }
+  const sp = document.querySelector('.splash-spinner');
+  if (sp) sp.style.display = 'none';
+}
+
+try {
+  if (!isPlatform && !rid) {
+    await import('./app.js');
+  } else {
+    await main();
+  }
+} catch (e) {
+  showFatal(e);
 }
