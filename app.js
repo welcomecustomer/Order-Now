@@ -1,167 +1,172 @@
+// firebase-sync.js
+// يربط app.js (اللي يخدم بـ localStorage) بـ Firebase Realtime Database
+// من غير ما تبدّل حتى سطر في app.js
+
 import { initializeApp } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-app.js";
 import { getDatabase, ref, onValue, update }
   from "https://www.gstatic.com/firebasejs/10.14.1/firebase-database.js";
 
-// ============ FIREBASE ============
-const firebaseConfig = {
-  projectId: "order-now-f9629",
-  databaseURL: "https://order-now-f9629-default-rtdb.europe-west1.firebasedatabase.app"
-};
-const db = getDatabase(initializeApp(firebaseConfig));
-const storeRef = ref(db, "store");
+const STORE_KEY = 'order_now_standalone_store_v3';   // نفس المفتاح في app.js
+const SESSION_KEY = 'order_now_active_session_id';
+const COLS = ['menuItems', 'customers', 'sessions', 'orders', 'notifications'];
 
-const COLS = ["customers", "sessions", "orders", "notifications"];
-const byNewest = (a, b) => (b.createdAt || "").localeCompare(a.createdAt || "");
-
-// ============ LOCAL (per-device) KEYS ============
-const LOCAL_SESSION_KEY = 'order_now_session_id';
-const LOCAL_CUSTOMER_KEY = 'order_now_customer_id';
-const LOCAL_STAFF_KEY = 'order_now_staff_mode';
-
-const MENU_ITEMS = [
-  { id: 'citrus-mint-spritz', name: 'Citrus & Mint Spritz', category: 'Drinks', desc: 'Blood orange, pressed lime, fresh mint.', price: 12.0, pointsCost: 210, pointsReward: 24 },
-  { id: 'artisanal-flat-white', name: 'Artisanal Flat White', category: 'Drinks', desc: 'Double-origin espresso with micro-foam.', price: 8.5, pointsCost: 150, pointsReward: 17 },
-  { id: 'pine-nut-mint-tea', name: 'Pine Nut Mint Tea', category: 'Drinks', desc: 'Green tea with fresh spearmint and pine nuts.', price: 7.0, pointsCost: 120, pointsReward: 14 },
-  { id: 'botanical-cold-brew', name: 'Botanical Cold Brew Tonic', category: 'Drinks', desc: 'Slow-steeped roast over chilled tonic.', price: 11.0, pointsCost: 190, pointsReward: 22 },
-  { id: 'zaatar-labneh-flatbread', name: 'Wood-Fired Labneh Flatbread', category: 'Kitchen', desc: 'Sourdough crust, labneh, roasted tomatoes, zaatar.', price: 22.0, pointsCost: 420, pointsReward: 44 },
-  { id: 'heirloom-tartine', name: 'Heirloom Tomato Tartine', category: 'Kitchen', desc: 'Charred loaf, olive oil, sea salt, basil.', price: 18.0, pointsCost: 340, pointsReward: 36 },
-  { id: 'pistachio-orange-tart', name: 'Pistachio & Orange Blossom Tart', category: 'Patisserie', desc: 'Flaky pastry with pistachio cream.', price: 14.5, pointsCost: 260, pointsReward: 29 },
-  { id: 'almond-brioche', name: 'Toasted Almond Brioche', category: 'Patisserie', desc: 'Warm brioche layered with frangipane.', price: 9.5, pointsCost: 170, pointsReward: 19 }
-];
-
-const TABLES = Array.from({ length: 10 }, (_, i) => ({
-  number: i + 1,
-  label: `Table ${String(i + 1).padStart(2, '0')}`,
-  seats: i % 3 === 0 ? 4 : 2,
-  zone: i < 2 ? 'Window' : i < 6 ? 'Main Hall' : 'Terrace'
+const db = getDatabase(initializeApp({
+  projectId: 'order-now-f9629',
+  databaseURL: 'https://order-now-f9629-default-rtdb.europe-west1.firebasedatabase.app'
 }));
+const storeRef = ref(db, 'store');
+const channel = typeof BroadcastChannel !== 'undefined' ? new BroadcastChannel('order_now_sync') : null;
+const rawSet = Storage.prototype.setItem;
 
-const daysAgoIso = (d) => new Date(Date.now() - d * 86400000).toISOString();
-const daysSince = (iso) => Math.max(0, Math.floor((Date.now() - new Date(iso).getTime()) / 86400000));
-const uid = (p) => `${p}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+// ---------- أدوات ----------
+const strip = (item) => JSON.parse(JSON.stringify(item, (k, v) =>
+  v === null || (Array.isArray(v) && v.length === 0) ? undefined : v));
 
-function computeTier(visits, lifetimePts) {
-  if (visits >= 7 && lifetimePts >= 400) return 'Reserve';
-  if (visits >= 3 && lifetimePts >= 150) return 'Regular';
-  return 'Guest';
-}
+const stable = (o) => JSON.stringify(o, (k, v) =>
+  v && typeof v === 'object' && !Array.isArray(v)
+    ? Object.keys(v).sort().reduce((a, x) => { a[x] = v[x]; return a; }, {})
+    : v);
 
-function getEarnRates(tier) {
-  if (tier === 'Reserve') return { visitBonus: 20, ptsPerTnd: 3 };
-  if (tier === 'Regular') return { visitBonus: 15, ptsPerTnd: 2.5 };
-  return { visitBonus: 10, ptsPerTnd: 2 };
-}
-
-function seedStore() {
-  return {
-    customers: [
-      { id: 'c1', passCode: 'ON-4082', name: 'Amine Ben Salem', phone: '+216 55 214 890', points: 145, lifetimePoints: 265, visitsCount: 4, lastVisitAt: daysAgoIso(5), lastNotifiedAt: null, tier: 'Regular', history: [{ id: 'h1', type: 'earned', points: 76, description: 'Table #3 Order (Regular)', createdAt: daysAgoIso(5) }], vouchers: [] },
-      { id: 'c2', passCode: 'ON-7319', name: 'Sarra Trabelsi', phone: '+216 98 441 205', points: 240, lifetimePoints: 510, visitsCount: 7, lastVisitAt: daysAgoIso(4), lastNotifiedAt: null, tier: 'Reserve', history: [{ id: 'h2', type: 'earned', points: 92, description: 'Table #6 Order (Reserve)', createdAt: daysAgoIso(4) }], vouchers: [] },
-      { id: 'c3', passCode: 'ON-1904', name: 'Youssef Khelifi', phone: '+216 22 618 330', points: 65, lifetimePoints: 65, visitsCount: 2, lastVisitAt: daysAgoIso(1), lastNotifiedAt: null, tier: 'Guest', history: [{ id: 'h3', type: 'earned', points: 27, description: 'Table #2 Espresso Order', createdAt: daysAgoIso(1) }], vouchers: [] }
-    ],
-    sessions: [],
-    orders: [],
-    notifications: []
-  };
-}
-
-// ============ STORE (synced with Firebase) ============
-function loadStore() {
-  return seedStore(); // valeur initiale seulement, Firebase la remplace aussitôt
-}
-
-function saveStore(s) {
-  const up = {};
-  COLS.forEach((col) => s[col].forEach((item) => {
-    up[`${col}/${item.id}`] = JSON.parse(JSON.stringify(item));
-  }));
-  update(storeRef, up).catch((err) => {
-    console.error('Firebase error:', err);
-    alert('Sync error: ' + err.message);
-  });
-}
-
-function fromDb(val) {
+// store محلي  ->  { collection: { id: item } }
+function snapshotOf(store) {
   const out = {};
-  COLS.forEach((col) => { out[col] = Object.values((val && val[col]) || {}); });
-  out.customers.forEach((c) => {
-    c.history = Object.values(c.history || {});
-    c.vouchers = Object.values(c.vouchers || {});
-    c.history.sort(byNewest);
+  COLS.forEach((c) => {
+    out[c] = {};
+    ((store && store[c]) || []).forEach((item, i) => {
+      if (!item || !item.id) return;
+      const s = strip(item);
+      delete s._o;
+      if (c === 'menuItems') s._o = i;   // باش يبقى ترتيب المنيو
+      out[c][item.id] = s;
+    });
   });
-  out.customers.sort((a, b) => (a.name || '').localeCompare(b.name || ''));
-  out.orders.forEach((o) => { o.items = Object.values(o.items || {}); });
-  out.orders.sort(byNewest);
-  out.sessions.sort(byNewest);
-  out.notifications.sort((a, b) => (b.sentAt || '').localeCompare(a.sentAt || ''));
   return out;
 }
 
-let store = loadStore();
-let isStaffMode = localStorage.getItem(LOCAL_STAFF_KEY) === 'true';
-let customerTab = 'guest';
-let staffTab = 'floor';
-let categoryFilter = 'All';
-let cart = [];
-let scannedTable = (() => {
-  const t = Number(new URLSearchParams(location.search).get('table'));
-  return t >= 1 && t <= 10 ? t : 4;
-})();
+// Firebase  ->  store محلي (arrays)
+function fromDb(val) {
+  const s = {};
+  COLS.forEach((c) => { s[c] = Object.values((val && val[c]) || {}); });
+  s.menuItems.sort((a, b) => (a._o ?? 0) - (b._o ?? 0));
+  s.menuItems.forEach((m) => { delete m._o; });
+  s.customers.forEach((c) => {
+    c.history = Object.values(c.history || {});
+    c.vouchers = Object.values(c.vouchers || {});
+    if (c.lastNotifiedAt === undefined) c.lastNotifiedAt = null;
+  });
+  s.orders.forEach((o) => { o.items = Object.values(o.items || {}); });
+  const newest = (k) => (a, b) => String(b[k] || '').localeCompare(String(a[k] || ''));
+  s.sessions.sort(newest('createdAt'));
+  s.orders.sort(newest('createdAt'));
+  s.notifications.sort(newest('sentAt'));
+  s.customers.sort((a, b) => String(a.name).localeCompare(String(b.name)));
+  return s;
+}
 
-const getActiveSession = () => store.sessions.find((s) => s.id === localStorage.getItem(LOCAL_SESSION_KEY)) || null;
-const getActiveCustomer = () => {
-  const sess = getActiveSession();
-  if (sess) return store.customers.find((c) => c.id === sess.customerId) || null;
-  const cid = localStorage.getItem(LOCAL_CUSTOMER_KEY);
-  return cid ? store.customers.find((c) => c.id === cid) || null : null;
+const readLocal = () => {
+  try { return JSON.parse(localStorage.getItem(STORE_KEY)); } catch { return null; }
 };
 
-function notifyBanner(title, body, showWalletBtn = false) {
-  const wrap = document.getElementById('live-banner-wrap');
-  document.getElementById('banner-title').textContent = title;
-  document.getElementById('banner-body').textContent = body;
-  document.getElementById('banner-action-btn').classList.toggle('hidden', !showWalletBtn);
-  wrap.classList.remove('hidden');
+const isTyping = () => {
+  const a = document.activeElement;
+  const root = document.getElementById('app-root');
+  return !!(a && root && root.contains(a) && /^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName));
+};
 
-  if ('Notification' in window && Notification.permission === 'granted') {
-    try { new Notification(title, { body }); } catch {}
+// ---------- محلي -> Firebase ----------
+let synced = {};   // آخر حالة معروفة
+
+function pushLocal(raw) {
+  let store;
+  try { store = JSON.parse(raw); } catch { return; }
+  const next = snapshotOf(store);
+  const up = {};
+  COLS.forEach((c) => {
+    const a = synced[c] || {};
+    const b = next[c];
+    Object.keys(b).forEach((id) => {
+      if (!a[id] || stable(a[id]) !== stable(b[id])) up[`${c}/${id}`] = b[id];
+    });
+    if (c === 'menuItems') {   // الحذف فقط للمنيو
+      Object.keys(a).forEach((id) => { if (!(id in b)) up[`${c}/${id}`] = null; });
+    }
+  });
+  synced = next;
+  if (!Object.keys(up).length) return;
+  update(storeRef, up).catch((e) => {
+    console.error('Firebase:', e);
+    alert('Sync error: ' + e.message);
+  });
+}
+
+// ---------- Firebase -> محلي ----------
+let latest = null;
+let pendingFlush = false;
+
+function flush() {
+  pendingFlush = false;
+  if (!latest) return;
+  const remote = latest;
+  const local = readLocal();
+  const remoteSnap = snapshotOf(remote);
+
+  // نفس المحتوى (صدى متاع كتابتنا) -> ما نعملو شي
+  if (local && stable(snapshotOf(local)) === stable(remoteSnap)) { synced = remoteSnap; return; }
+
+  const activeId = localStorage.getItem(SESSION_KEY);
+  const wasVerified = new Set(((local && local.sessions) || []).filter((s) => s.status === 'verified').map((s) => s.id));
+  const justVerified = remote.sessions.find((s) => s.id === activeId && s.status === 'verified' && !wasVerified.has(s.id));
+
+  rawSet.call(localStorage, STORE_KEY, JSON.stringify(remote));
+  synced = remoteSnap;
+
+  if (channel) {
+    channel.postMessage({
+      type: 'sync',
+      event: justVerified ? { type: 'session:verified', sessionId: justVerified.id, tableNumber: justVerified.tableNumber } : null
+    });
   }
 }
 
-// ============ LIVE SYNC ============
-let firstLoad = true;
-onValue(storeRef, (snap) => {
-  const val = snap.val();
-  if (!val || !val.customers) { saveStore(seedStore()); return; }
-
-  const prev = store;
-  store = fromDb(val);
-
-  if (!isStaffMode && !firstLoad) {
-    const sess = getActiveSession();
-    const before = sess && prev.sessions.find((s) => s.id === sess.id);
-    if (sess && before && before.status !== 'verified' && sess.status === 'verified') {
-      notifyBanner(`Table ${String(sess.tableNumber).padStart(2, '0')} Verified`, 'Your server confirmed your table. Menu is unlocked!');
-    }
-    const cust = getActiveCustomer();
-    if (cust) {
-      const known = new Set(prev.notifications.map((n) => n.id));
-      store.notifications
-        .filter((n) => n.customerId === cust.id && !known.has(n.id))
-        .forEach((n) => notifyBanner(n.title, n.message, true));
-    }
-  }
-  firstLoad = false;
-
-  // ما نعاودوش render كان المستخدم يكتب في input
-  const a = document.activeElement;
-  const typingRetention = a && a.id === 'ret-msg';
-  const form = document.getElementById('checkin-form');
-  const typingCheckin = form && ((document.getElementById('in-name')?.value) || (document.getElementById('in-phone')?.value));
-  if (typingRetention || typingCheckin) return;
-  render();
+// ---------- البداية ----------
+const firstSnap = new Promise((resolve) => {
+  let first = true;
+  onValue(storeRef, (snap) => {
+    const val = snap.val();
+    if (first) { first = false; resolve(val); return; }
+    if (!val) return;
+    latest = fromDb(val);
+    if (isTyping()) { pendingFlush = true; return; }   // ما نقطعوش على المستخدم وهو يكتب
+    flush();
+  }, (err) => {
+    console.error('Firebase:', err);
+    alert('Firebase error: ' + err.message);
+    resolve(null);
+  });
 });
 
+const first = await Promise.race([firstSnap, new Promise((r) => setTimeout(() => r(null), 6000))]);
+
+if (first && typeof first === 'object') {
+  const s = fromDb(first);
+  rawSet.call(localStorage, STORE_KEY, JSON.stringify(s));
+  synced = snapshotOf(s);
+} else {
+  localStorage.removeItem(STORE_KEY);   // Firebase فارغ: app.js يزرع البيانات التجريبية ونبعثوها
+  synced = {};
+}
+
+Storage.prototype.setItem = function (k, v) {
+  rawSet.call(this, k, v);
+  if (this === localStorage && k === STORE_KEY) pushLocal(v);
+};
+
+document.addEventListener('focusout', () => {
+  if (!pendingFlush) return;
+  setTimeout(() => { if (pendingFlush && !isTyping()) flush(); }, 400);
+});
+
+await import('./app.js');
 
 
 
