@@ -1,3 +1,38 @@
+import { initializeApp } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-app.js";
+import { getDatabase, ref, push, set, onValue, update, serverTimestamp }
+  from "https://www.gstatic.com/firebasejs/10.14.1/firebase-database.js";
+
+const firebaseConfig = {
+  apiKey: "...",
+  authDomain: "order-now-f9629.firebaseapp.com",
+  databaseURL: "https://order-now-f9629-default-rtdb.europe-west1.firebasedatabase.app",
+  projectId: "order-now-f9629",
+  appId: "..."
+};
+
+const app = initializeApp(firebaseConfig);
+const db = getDatabase(app);
+
+// إرسال طلب جديد
+export function sendOrder(table, items, total) {
+  return push(ref(db, "orders"), {
+    table,
+    items,            // مثال: [{name:"Pizza", qty:2, price:12}]
+    total,
+    status: "new",
+    createdAt: serverTimestamp()
+  });
+}
+
+// الكوزينة / الكاشي يسمعو للطلبات مباشرة
+export function listenOrders(callback) {
+  onValue(ref(db, "orders"), snap => callback(snap.val() || {}));
+}
+
+// تغيير الحالة
+export function setStatus(orderId, status) {
+  return update(ref(db, `orders/${orderId}`), { status });
+}
 const STORE_KEY = 'order_now_vanilla_store_v1';
 const LOCAL_SESSION_KEY = 'order_now_session_id';
 const LOCAL_CUSTOMER_KEY = 'order_now_customer_id';
