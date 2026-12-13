@@ -1,9 +1,28 @@
 (() => {
-  const STORE_KEY = 'order_now_standalone_store_v3';
-  const SESSION_KEY = 'order_now_active_session_id';
-  const CUSTOMER_KEY = 'order_now_active_customer_id';
-  const STAFF_KEY = 'order_now_staff_mode';
-  const channel = typeof BroadcastChannel !== 'undefined' ? new BroadcastChannel('order_now_sync') : null;
+  const CTX = window.ORDER_NOW_CTX || {
+    platform: false,
+    rid: '',
+    storeKey: 'order_now_store_v4_',
+    sessionKey: 'order_now_active_session_',
+    customerKey: 'order_now_active_customer_',
+    staffKey: 'order_now_staff_mode_',
+    infoKey: 'order_now_info_',
+    channelName: 'order_now_sync_',
+  };
+  const STORE_KEY = CTX.storeKey;
+  const SESSION_KEY = CTX.sessionKey;
+  const CUSTOMER_KEY = CTX.customerKey;
+  const STAFF_KEY = CTX.staffKey;
+  const INFO_KEY = CTX.infoKey;
+  // !!! بدّل هذا الباسورد متاع الـ Platform Owner !!!
+  const PLATFORM_PASSWORD = 'change-me-2026';
+  const PLATFORM_AUTH_KEY = 'order_now_platform_auth';
+  const channel = typeof BroadcastChannel !== 'undefined' ? new BroadcastChannel(CTX.channelName) : null;
+
+  window.setTimeout(() => {
+    const splash = document.getElementById('splash-screen');
+    if (splash) splash.classList.add('fade-out');
+  }, 1700);
 
   const DEFAULT_MENU_ITEMS = [
     {
@@ -145,60 +164,8 @@
   function createDefaultStore() {
     return {
       menuItems: DEFAULT_MENU_ITEMS.map((m) => ({ ...m })),
-      tables: DEFAULT_TABLES.map((t) => ({ ...t })),
-      customers: [
-        {
-          id: 'cust_ines',
-          passCode: 'ON-4821',
-          name: 'Ines Ben Ali',
-          phone: '58367465',
-          points: 165,
-          lifetimePoints: 285,
-          visitsCount: 4,
-          lastVisitAt: daysAgoIso(5),
-          lastNotifiedAt: null,
-          tier: 'Regular',
-          history: [
-            {
-              id: 'hist_1',
-              type: 'earned',
-              points: 15,
-              description: 'Verified visit at Table 04',
-              createdAt: daysAgoIso(5),
-            },
-            {
-              id: 'hist_2',
-              type: 'earned',
-              points: 65,
-              description: 'Lunch & coffee order (26.00 TND)',
-              createdAt: daysAgoIso(5),
-            },
-          ],
-          vouchers: [],
-        },
-        {
-          id: 'cust_karim',
-          passCode: 'ON-9104',
-          name: 'Karim Mansouri',
-          phone: '22914032',
-          points: 245,
-          lifetimePoints: 490,
-          visitsCount: 7,
-          lastVisitAt: daysAgoIso(4),
-          lastNotifiedAt: null,
-          tier: 'Reserve',
-          history: [
-            {
-              id: 'hist_3',
-              type: 'earned',
-              points: 20,
-              description: 'Verified visit at Table 02',
-              createdAt: daysAgoIso(4),
-            },
-          ],
-          vouchers: [],
-        },
-      ],
+      tables: DEFAULT_TABLES.map((t) => ({ id: `t${t.number}`, ...t })),
+      customers: [],
       sessions: [],
       orders: [],
       notifications: [],
@@ -218,8 +185,12 @@
         parsed.menuItems = DEFAULT_MENU_ITEMS.map((m) => ({ ...m }));
       }
       if (!Array.isArray(parsed.tables) || parsed.tables.length === 0) {
-        parsed.tables = DEFAULT_TABLES.map((t) => ({ ...t }));
+        parsed.tables = DEFAULT_TABLES.map((t) => ({ id: `t${t.number}`, ...t }));
       }
+      parsed.tables.forEach((tb) => { if (!tb.id) tb.id = `t${tb.number}`; });
+      ['customers', 'sessions', 'orders', 'notifications'].forEach((k) => {
+        if (!Array.isArray(parsed[k])) parsed[k] = [];
+      });
       return parsed;
     } catch {
       return createDefaultStore();
@@ -234,23 +205,468 @@
   }
 
   function firePhoneNotification(title, body) {
-    if (
-      typeof window !== 'undefined' &&
-      'Notification' in window &&
-      Notification.permission === 'granted'
-    ) {
-      try {
-        new Notification(title, { body });
-      } catch {
-        // Ignore restricted iframe notification error
+    if (typeof window === 'undefined' || !('Notification' in window) || Notification.permission !== 'granted') return;
+    const opts = { body, icon: './images/icon-192.png', badge: './images/icon-192.png' };
+    const fallback = () => {
+      try { new Notification(title, opts); } catch { /* ignore restricted iframe error */ }
+    };
+    try {
+      if (navigator.serviceWorker && navigator.serviceWorker.getRegistration) {
+        navigator.serviceWorker.getRegistration().then((reg) => {
+          if (reg && reg.showNotification) reg.showNotification(title, opts).catch(fallback);
+          else fallback();
+        }).catch(fallback);
+      } else {
+        fallback();
       }
+    } catch {
+      fallback();
     }
+  }
+
+  async function enablePush(customerId) {
+    try {
+      if (window.ORDER_NOW_PUSH) return await window.ORDER_NOW_PUSH.enable(customerId);
+    } catch (e) {
+      console.warn('Push:', e);
+      return 'error';
+    }
+    return 'unavailable';
+  }
+
+  function loadInfo() {
+    try { return JSON.parse(localStorage.getItem(INFO_KEY)); } catch { return null; }
+  }
+
+  function appUrl(query) {
+    return `${window.location.origin}${window.location.pathname}${query || ''}`;
+  }
+
+  function applyBranding(name) {
+    const brand = document.querySelector('#brand-home-link span');
+    if (brand) brand.textContent = name;
+    const st = document.querySelector('.splash-title');
+    if (st) st.textContent = name;
+    document.title = `${name} — Order Now`;
+  }
+
+  function hideHeaderControls() {
+    const b = document.getElementById('header-primary-btn');
+    if (b) b.style.display = 'none';
+    const m = document.getElementById('mobile-nav');
+    if (m) m.style.display = 'none';
+    const d = document.getElementById('desktop-nav');
+    if (d) d.innerHTML = '';
+  }
+
+  function renderLanding() {
+    hideHeaderControls();
+    document.getElementById('app-root').innerHTML = `
+      <section class="container-narrow">
+        <div class="card" style="text-align:center;padding:36px">
+          <p class="meta-label">Order Now · QR Dining &amp; Loyalty Wallet</p>
+          <h1 class="page-title">Scan the QR code on your table</h1>
+          <p class="muted-copy">Open your restaurant's QR code with your phone camera to start ordering and earning points.</p>
+          <p style="margin:24px 0 0"><a class="link-btn" href="?platform=1">Restaurant owner? Platform access</a></p>
+        </div>
+      </section>
+    `;
+  }
+
+  function renderNotFound() {
+    hideHeaderControls();
+    document.getElementById('app-root').innerHTML = `
+      <section class="container-narrow">
+        <div class="card" style="text-align:center;padding:36px">
+          <p class="meta-label">Restaurant not found</p>
+          <h1 class="page-title" style="font-size:26px">We could not find "${esc(CTX.rid)}"</h1>
+          <p class="muted-copy">This QR code may be outdated or the restaurant is no longer active. Please ask your server for help.</p>
+        </div>
+      </section>
+    `;
+  }
+
+  // ---------- Platform owner console (create restaurants + QR codes) ----------
+  function slugify(s) {
+    return String(s || '')
+      .toLowerCase()
+      .normalize('NFD')
+      .replace(/[̀-ͯ]/g, '')
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-+|-+$/g, '')
+      .slice(0, 30);
+  }
+
+  function randDigits(n) {
+    return Array.from({ length: n }, () => Math.floor(Math.random() * 10)).join('');
+  }
+
+  function makeQrPng(text, name, size) {
+    const tmp = document.createElement('div');
+    tmp.style.cssText = 'position:fixed;left:-9999px;top:0';
+    document.body.appendChild(tmp);
+    renderQrInto(tmp, text, size);
+    const src = tmp.querySelector('canvas');
+    let url = null;
+    if (src) {
+      const pad = 48;
+      const extra = 110;
+      const out = document.createElement('canvas');
+      out.width = src.width + pad * 2;
+      out.height = src.height + pad * 2 + extra;
+      const g = out.getContext('2d');
+      g.fillStyle = '#ffffff';
+      g.fillRect(0, 0, out.width, out.height);
+      g.drawImage(src, pad, pad);
+      g.fillStyle = '#132B1D';
+      g.textAlign = 'center';
+      g.font = '600 34px Georgia, serif';
+      g.fillText(name, out.width / 2, src.height + pad + 62, out.width - 40);
+      g.font = '500 18px sans-serif';
+      g.fillText('SCAN · ORDER · EARN', out.width / 2, src.height + pad + 98);
+      url = out.toDataURL('image/png');
+    }
+    tmp.remove();
+    return url;
+  }
+
+  function startPlatform() {
+    hideHeaderControls();
+    const root = document.getElementById('app-root');
+    const btn = document.getElementById('header-primary-btn');
+    document.title = 'Order Now — Platform';
+
+    const newDraft = () => ({ name: '', slug: '', staffCode: randDigits(4), menuPass: randDigits(8) });
+
+    function loadPlatformStore() {
+      try {
+        const parsed = JSON.parse(localStorage.getItem(STORE_KEY));
+        if (parsed && Array.isArray(parsed.restaurants)) return parsed;
+      } catch { /* ignore */ }
+      return { restaurants: [] };
+    }
+
+    const pui = {
+      authed: localStorage.getItem(PLATFORM_AUTH_KEY) === 'true',
+      error: null,
+      notice: null,
+      slugEdited: false,
+      draft: newDraft(),
+      store: loadPlatformStore(),
+    };
+
+    function savePlatform() {
+      localStorage.setItem(STORE_KEY, JSON.stringify(pui.store));
+      if (channel) channel.postMessage({ type: 'sync', event: null });
+    }
+
+    function renderP() {
+      if (pui.authed) renderDash();
+      else renderLogin();
+    }
+
+    function renderLogin() {
+      btn.style.display = 'none';
+      root.innerHTML = `
+        <section class="container-narrow">
+          <div class="card">
+            <p class="meta-label">Order Now · Platform Owner</p>
+            <h1 class="page-title" style="font-size:26px">Restaurants Console</h1>
+            <p class="muted-copy">Create restaurants and get a dedicated QR code for each one.</p>
+            <form id="platform-login-form" class="form-stack">
+              <div>
+                <label class="field-label" for="platform-pass">Platform password</label>
+                <input id="platform-pass" type="password" required class="input font-mono" placeholder="Enter platform password" />
+              </div>
+              ${pui.error ? `<div class="form-error">${esc(pui.error)}</div>` : ''}
+              <button type="submit" class="btn-forest">Unlock</button>
+            </form>
+          </div>
+        </section>
+      `;
+      document.getElementById('platform-login-form').addEventListener('submit', (e) => {
+        e.preventDefault();
+        const v = document.getElementById('platform-pass').value;
+        if (v === PLATFORM_PASSWORD) {
+          pui.authed = true;
+          pui.error = null;
+          localStorage.setItem(PLATFORM_AUTH_KEY, 'true');
+          renderP();
+        } else {
+          pui.error = 'Wrong platform password.';
+          renderLogin();
+        }
+      });
+    }
+
+    function renderDash() {
+      btn.style.display = '';
+      btn.textContent = 'Sign out';
+      btn.onclick = () => {
+        pui.authed = false;
+        localStorage.removeItem(PLATFORM_AUTH_KEY);
+        renderP();
+      };
+
+      const list = pui.store.restaurants;
+      const d = pui.draft;
+
+      root.innerHTML = `
+        <section class="container">
+          <div class="section-header">
+            <div>
+              <p class="meta-label">Platform Owner · One QR code per restaurant</p>
+              <h1 class="page-title">Restaurants (${list.length})</h1>
+            </div>
+          </div>
+
+          <form id="create-rest-form" class="card form-stack" style="margin-top:24px">
+            <h2 class="font-display" style="margin:0;font-size:20px">Add a restaurant</h2>
+            <div class="grid-2">
+              <div>
+                <label class="field-label" for="rest-name">Restaurant name</label>
+                <input id="rest-name" type="text" required class="input" placeholder="e.g. Café De Hoek" value="${esc(d.name)}" />
+              </div>
+              <div>
+                <label class="field-label" for="rest-slug">Link name (letters, numbers, dashes)</label>
+                <input id="rest-slug" type="text" required class="input font-mono" placeholder="cafe-de-hoek" value="${esc(d.slug)}" />
+              </div>
+            </div>
+            <div class="grid-2">
+              <div>
+                <label class="field-label" for="rest-staff">Staff code (staff logs in with name "admin" + this code)</label>
+                <input id="rest-staff" type="text" required class="input font-mono" value="${esc(d.staffCode)}" />
+              </div>
+              <div>
+                <label class="field-label" for="rest-menupass">Menu editor password</label>
+                <input id="rest-menupass" type="text" required class="input font-mono" value="${esc(d.menuPass)}" />
+              </div>
+            </div>
+            <p id="rest-url-preview" class="meta-label font-mono" style="word-break:break-all">${esc(appUrl('?r=' + (d.slug || 'your-restaurant')))}</p>
+            ${pui.error ? `<div class="form-error">${esc(pui.error)}</div>` : ''}
+            <button type="submit" class="btn-forest" style="width:auto;align-self:flex-start">Create restaurant &amp; QR</button>
+          </form>
+
+          ${pui.notice ? `<div class="added-banner"><span>${esc(pui.notice)}</span></div>` : ''}
+
+          <div class="editor-grid">
+            ${list
+              .map((r) => `
+                <div class="card" data-rest-card="${esc(r.id)}">
+                  <div class="rest-top">
+                    <div id="pqr-${esc(r.id)}" class="rest-qr"></div>
+                    <div style="min-width:0;flex:1">
+                      <h3 class="font-display" style="margin:0;font-size:20px">${esc(r.name)}</h3>
+                      <p class="meta-label font-mono" style="margin-top:4px;word-break:break-all">${esc(appUrl('?r=' + r.id))}</p>
+                      <div class="rest-actions">
+                        <button type="button" class="btn-forest-sm" data-rest-dl="${esc(r.id)}">Download QR</button>
+                        <button type="button" class="btn-outline" style="height:36px;font-size:12px" data-rest-print="${esc(r.id)}">Print</button>
+                        <button type="button" class="btn-outline" style="height:36px;font-size:12px" data-rest-copy="${esc(r.id)}">Copy link</button>
+                        <a class="btn-outline" style="height:36px;font-size:12px;text-decoration:none" target="_blank" rel="noopener" href="${esc(appUrl('?r=' + r.id))}">Open</a>
+                      </div>
+                    </div>
+                  </div>
+                  <div class="grid-2" style="margin-top:14px;gap:10px">
+                    <div>
+                      <label class="field-label">Name</label>
+                      <input type="text" class="input" style="height:38px" data-rf="name" value="${esc(r.name)}" />
+                    </div>
+                    <div>
+                      <label class="field-label">Staff code</label>
+                      <input type="text" class="input font-mono" style="height:38px" data-rf="staffCode" value="${esc(r.staffCode)}" />
+                    </div>
+                  </div>
+                  <div style="margin-top:10px">
+                    <label class="field-label">Menu editor password</label>
+                    <input type="text" class="input font-mono" style="height:38px" data-rf="menuPass" value="${esc(r.menuPass)}" />
+                  </div>
+                  <div style="margin-top:14px;padding-top:12px;border-top:1px solid var(--border);display:flex;justify-content:flex-end;gap:8px">
+                    <button type="button" class="btn-outline" style="height:36px;color:var(--red)" data-rest-del="${esc(r.id)}">Delete</button>
+                    <button type="button" class="btn-forest-sm" data-rest-save="${esc(r.id)}">Save</button>
+                  </div>
+                </div>
+              `)
+              .join('')}
+          </div>
+        </section>
+      `;
+
+      list.forEach((r) => {
+        renderQrInto(document.getElementById(`pqr-${r.id}`), appUrl('?r=' + r.id), 120);
+      });
+
+      const nameInput = document.getElementById('rest-name');
+      const slugInput = document.getElementById('rest-slug');
+      const staffInput = document.getElementById('rest-staff');
+      const passInput = document.getElementById('rest-menupass');
+      const preview = document.getElementById('rest-url-preview');
+      const updatePreview = () => {
+        preview.textContent = appUrl('?r=' + (pui.draft.slug || 'your-restaurant'));
+      };
+      nameInput.addEventListener('input', () => {
+        pui.draft.name = nameInput.value;
+        if (!pui.slugEdited) {
+          pui.draft.slug = slugify(nameInput.value);
+          slugInput.value = pui.draft.slug;
+        }
+        updatePreview();
+      });
+      slugInput.addEventListener('input', () => {
+        pui.slugEdited = true;
+        pui.draft.slug = slugify(slugInput.value);
+        updatePreview();
+      });
+      staffInput.addEventListener('input', () => { pui.draft.staffCode = staffInput.value; });
+      passInput.addEventListener('input', () => { pui.draft.menuPass = passInput.value; });
+
+      document.getElementById('create-rest-form').addEventListener('submit', (e) => {
+        e.preventDefault();
+        const name = pui.draft.name.trim();
+        const slug = slugify(pui.draft.slug || name);
+        const staffCode = pui.draft.staffCode.trim();
+        const menuPass = pui.draft.menuPass.trim();
+        if (!name || !slug || !staffCode || !menuPass) {
+          pui.error = 'Please fill in every field.';
+          renderDash();
+          return;
+        }
+        if (pui.store.restaurants.some((r) => r.id === slug)) {
+          pui.error = 'This link name is already used by another restaurant.';
+          renderDash();
+          return;
+        }
+        pui.store.restaurants.unshift({
+          id: slug,
+          name,
+          staffCode,
+          menuPass,
+          createdAt: new Date().toISOString(),
+        });
+        pui.error = null;
+        pui.notice = `Created "${name}". Download its QR code below and give it to the restaurant.`;
+        pui.draft = newDraft();
+        pui.slugEdited = false;
+        savePlatform();
+        renderDash();
+      });
+
+      const findRest = (id) => pui.store.restaurants.find((r) => r.id === id);
+
+      document.querySelectorAll('[data-rest-dl]').forEach((b) => {
+        b.addEventListener('click', () => {
+          const r = findRest(b.getAttribute('data-rest-dl'));
+          if (!r) return;
+          const url = makeQrPng(appUrl('?r=' + r.id), r.name, 512);
+          if (!url) return;
+          const a = document.createElement('a');
+          a.href = url;
+          a.download = `${r.id}-qr.png`;
+          document.body.appendChild(a);
+          a.click();
+          a.remove();
+        });
+      });
+
+      document.querySelectorAll('[data-rest-print]').forEach((b) => {
+        b.addEventListener('click', () => {
+          const r = findRest(b.getAttribute('data-rest-print'));
+          if (!r) return;
+          const url = makeQrPng(appUrl('?r=' + r.id), r.name, 512);
+          if (!url) return;
+          const w = window.open('', '_blank');
+          if (!w) {
+            alert('Please allow pop-ups to print the QR code.');
+            return;
+          }
+          w.document.write(
+            `<!doctype html><title>${esc(r.name)} QR</title><body style="margin:0;display:flex;justify-content:center"><img src="${url}" style="max-width:100%;height:auto" onload="setTimeout(function(){window.print()},200)"></body>`
+          );
+          w.document.close();
+        });
+      });
+
+      document.querySelectorAll('[data-rest-copy]').forEach((b) => {
+        b.addEventListener('click', () => {
+          const r = findRest(b.getAttribute('data-rest-copy'));
+          if (!r || !navigator.clipboard) return;
+          navigator.clipboard.writeText(appUrl('?r=' + r.id)).then(() => {
+            pui.notice = `Link for "${r.name}" copied.`;
+            renderDash();
+          }).catch(() => {});
+        });
+      });
+
+      document.querySelectorAll('[data-rest-save]').forEach((b) => {
+        b.addEventListener('click', () => {
+          const id = b.getAttribute('data-rest-save');
+          const r = findRest(id);
+          const card = document.querySelector(`[data-rest-card="${id}"]`);
+          if (!r || !card) return;
+          const name = card.querySelector('[data-rf="name"]').value.trim();
+          const staffCode = card.querySelector('[data-rf="staffCode"]').value.trim();
+          const menuPass = card.querySelector('[data-rf="menuPass"]').value.trim();
+          if (!name || !staffCode || !menuPass) {
+            pui.error = 'Name, staff code and menu password cannot be empty.';
+            renderDash();
+            return;
+          }
+          r.name = name;
+          r.staffCode = staffCode;
+          r.menuPass = menuPass;
+          pui.error = null;
+          pui.notice = `Saved "${name}".`;
+          savePlatform();
+          renderDash();
+        });
+      });
+
+      document.querySelectorAll('[data-rest-del]').forEach((b) => {
+        b.addEventListener('click', () => {
+          const r = findRest(b.getAttribute('data-rest-del'));
+          if (!r) return;
+          if (!window.confirm(`Delete "${r.name}"? Its QR code will stop working.`)) return;
+          pui.store.restaurants = pui.store.restaurants.filter((x) => x.id !== r.id);
+          pui.notice = `Deleted "${r.name}".`;
+          savePlatform();
+          renderDash();
+        });
+      });
+    }
+
+    if (channel) {
+      channel.onmessage = () => {
+        pui.store = loadPlatformStore();
+        renderP();
+      };
+    }
+    window.addEventListener('storage', (e) => {
+      if (e.key === STORE_KEY) {
+        pui.store = loadPlatformStore();
+        renderP();
+      }
+    });
+
+    renderP();
+  }
+
+  if (CTX.platform) {
+    startPlatform();
+    return;
+  }
+  if (!CTX.rid) {
+    renderLanding();
+    return;
+  }
+  if (!loadInfo()) {
+    renderNotFound();
+    return;
   }
 
   const urlParams = new URLSearchParams(window.location.search);
   const initialTable = Number(urlParams.get('table'));
 
   const ui = {
+    info: loadInfo(),
     store: loadStore(),
     isStaffMode: localStorage.getItem(STAFF_KEY) === 'true',
     menuEditorUnlocked: false,
@@ -328,6 +744,7 @@
 
   if (channel) {
     channel.onmessage = (evt) => {
+      ui.info = loadInfo() || ui.info;
       ui.store = loadStore();
       handleSyncEvent(evt.data && evt.data.event);
       render();
@@ -335,7 +752,8 @@
   }
 
   window.addEventListener('storage', (e) => {
-    if (e.key === STORE_KEY) {
+    if (e.key === STORE_KEY || e.key === INFO_KEY) {
+      ui.info = loadInfo() || ui.info;
       ui.store = loadStore();
       render();
     }
@@ -385,7 +803,8 @@
   }
 
   function isStaffCredentials(name, phone) {
-    return name.trim().toLowerCase() === 'admin' && /^0{2,}$/.test(phone.replace(/\s+/g, ''));
+    const code = String((ui.info && ui.info.staffCode) || '').replace(/\s+/g, '');
+    return Boolean(code) && name.trim().toLowerCase() === 'admin' && phone.replace(/\s+/g, '') === code;
   }
 
   function renderQrInto(el, text, size) {
@@ -539,7 +958,7 @@
     root.innerHTML = `
       <section class="container-narrow">
         <div class="card">
-          <p class="meta-label">Table Check-In · Server Presence Verification</p>
+          <p class="meta-label">${esc(ui.info.name)} · Table Check-In</p>
           <h1 class="page-title">Choose your table and verify with your server</h1>
           <p class="muted-copy">
             Enter your table number, name, and phone number to unlock the menu and your Loyalty Wallet.
@@ -652,7 +1071,7 @@
         'Notification' in window &&
         Notification.permission === 'default'
       ) {
-        Notification.requestPermission().catch(() => {});
+        Notification.requestPermission().then(() => enablePush(customer.id)).catch(() => {});
       }
 
       const normalizedPhone = enteredPhone.replace(/\s+/g, '');
@@ -706,6 +1125,7 @@
       localStorage.setItem(SESSION_KEY, session.id);
       localStorage.setItem(CUSTOMER_KEY, customer.id);
       saveStore(ui.store, { type: 'session:created' });
+      enablePush(customer.id);
       render();
     });
   }
@@ -1479,15 +1899,29 @@
 
     renderQrInto(
       document.getElementById('wallet-pass-qr'),
-      `${window.location.origin}${window.location.pathname}?pass=${cust.passCode}`,
+      appUrl(`?r=${CTX.rid}&pass=${cust.passCode}`),
       84
     );
 
     document.getElementById('enable-phone-alerts-btn').onclick = async () => {
-      if (!('Notification' in window)) return;
+      if (!('Notification' in window)) {
+        ui.banner = {
+          title: 'Install the app first',
+          body: 'On iPhone: tap Share, then "Add to Home Screen", open the app from your home screen, then tap Enable Phone Alerts again.',
+        };
+        render();
+        return;
+      }
       const perm = await Notification.requestPermission();
       if (perm === 'granted') {
-        firePhoneNotification('Order Now', 'Phone alerts active for 4-day invitations and order updates.');
+        const status = await enablePush(cust.id);
+        ui.banner =
+          status === 'ready'
+            ? { title: 'Phone alerts active', body: 'You will get notifications from this restaurant even when the app is closed.' }
+            : { title: 'Alerts active while the app is open', body: 'Background phone notifications are not configured yet.' };
+        firePhoneNotification(ui.info.name, 'Phone alerts are on.');
+      } else {
+        ui.banner = { title: 'Alerts blocked', body: 'Allow notifications for this site in your browser settings, then try again.' };
       }
       render();
     };
@@ -1838,8 +2272,9 @@
               id: makeId('notif'),
               customerId: c.id,
               customerName: c.name,
-              title: `We haven't seen you in ${d} days`,
-              message: `${ui.customRetentionMsg} You have ${c.points} pts waiting.`,
+              title: ui.info.name,
+              message: ui.customRetentionMsg,
+              link: appUrl(`?r=${CTX.rid}&view=wallet`),
               sentAt: new Date().toISOString(),
             };
             ui.store.notifications.unshift(notif);
@@ -1873,8 +2308,9 @@
             id: makeId('notif'),
             customerId: c.id,
             customerName: c.name,
-            title: 'Order Now misses you',
-            message: `${ui.customRetentionMsg} (${c.points} pts ready)`,
+            title: ui.info.name,
+            message: ui.customRetentionMsg,
+            link: appUrl(`?r=${CTX.rid}&view=wallet`),
             sentAt: new Date().toISOString(),
           };
           ui.store.notifications.unshift(notif);
@@ -1915,7 +2351,7 @@
           e.preventDefault();
           const u = document.getElementById('menu-auth-user').value.trim().toLowerCase();
           const p = document.getElementById('menu-auth-pass').value.trim();
-          if (u === 'change the menu' && p === '12345678910') {
+          if (u === 'change the menu' && p === String(ui.info.menuPass)) {
             ui.menuEditorUnlocked = true;
             ui.menuEditorError = null;
             render();
@@ -2096,6 +2532,7 @@
         for (let i = 1; i <= nextCount; i += 1) {
           nextTables.push(
             existingMap.get(i) || {
+              id: `t${i}`,
               number: i,
               label: `Table ${padTable(i)}`,
               seats: 4,
@@ -2213,7 +2650,7 @@
     root.innerHTML = `
       <section class="container-narrow">
         <div class="card" style="text-align:center">
-          <p class="meta-label">Single Shared QR · Tables 01–${padTable(tables.length)}</p>
+          <p class="meta-label">${esc(ui.info.name)} · Single Shared QR · Tables 01–${padTable(tables.length)}</p>
           <h1 class="page-title" style="font-size:28px">Universal Table QR Code</h1>
           <p class="muted-copy">
             Place this same QR code on every table. Guests open Order Now and enter their table number, name, and phone.
@@ -2221,6 +2658,7 @@
           <div style="margin:24px auto;display:inline-flex;padding:14px;border:1px solid var(--border);border-radius:16px;background:#ffffff">
             <div id="universal-qr-box"></div>
           </div>
+          <p class="muted-copy font-mono" style="font-size:11px;word-break:break-all;margin:0 0 14px">${esc(appUrl('?r=' + CTX.rid))}</p>
           <div>
             <button type="button" id="open-guest-checkin-btn" class="btn-forest" style="width:auto">
               Open Guest Check-In Page
@@ -2232,7 +2670,7 @@
 
     renderQrInto(
       document.getElementById('universal-qr-box'),
-      `${window.location.origin}${window.location.pathname}`,
+      appUrl(`?r=${CTX.rid}`),
       180
     );
 
@@ -2263,6 +2701,7 @@
       ui.countdownIntervalId = null;
     }
 
+    applyBranding(ui.info.name);
     renderHeader();
     renderBanner();
     const root = document.getElementById('app-root');
@@ -2320,9 +2759,5 @@
   });
 
   render();
-
-  window.setTimeout(() => {
-    const splash = document.getElementById('splash-screen');
-    if (splash) splash.classList.add('fade-out');
-  }, 1700);
+  if (ui.activeCustomerId) enablePush(ui.activeCustomerId);
 })();
