@@ -913,37 +913,91 @@ button:disabled {
 
 .floor-tile {
   border-radius: 12px;
-  border: 1px solid var(--border);
-  background: var(--surface);
-  padding: 12px;
+  border: 1px solid #166534;
+  background: #15803d;
+  color: #ffffff;
+  padding: 13px;
+  transition: background-color 0.15s ease, border-color 0.15s ease;
 }
 
 .floor-tile.occupied {
-  border-color: rgba(22, 163, 74, 0.45);
-  background: var(--bg);
+  border-color: #b91c1c;
+  background: #dc2626;
+  color: #ffffff;
 }
 
 .floor-tile.pending {
-  border-color: rgba(180, 83, 9, 0.45);
-  background: var(--bg);
+  border-color: #d97706;
+  background: #fef3c7;
+  color: #92400e;
 }
 
 .status-free {
   font-size: 11px;
   font-weight: 600;
-  color: var(--green);
+  color: rgba(255, 255, 255, 0.95);
 }
 
 .status-occupied {
   font-size: 11px;
   font-weight: 600;
-  color: var(--ink);
+  color: rgba(255, 255, 255, 0.92);
 }
 
 .status-pending {
   font-size: 11px;
   font-weight: 600;
-  color: var(--amber);
+  color: #92400e;
+}
+
+.free-circle-btn {
+  width: 36px;
+  height: 36px;
+  border-radius: 999px;
+  border: 2px solid #ffffff;
+  background: #facc15;
+  color: #111111;
+  font-family: var(--font-sans);
+  font-size: 10px;
+  font-weight: 700;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.18);
+  transition: transform 0.15s ease, background-color 0.15s ease;
+}
+
+.free-circle-btn:hover {
+  transform: scale(1.06);
+  background: #f59e0b;
+}
+
+.prep-min-input {
+  width: 58px;
+  height: 34px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--bg);
+  text-align: center;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.points-rewards-grid {
+  margin-top: 14px;
+  display: grid;
+  gap: 12px;
+  grid-template-columns: 1fr;
+}
+
+@media (min-width: 600px) {
+  .points-rewards-grid {
+    grid-template-columns: repeat(2, 1fr);
+  }
 }
 
 /* Table & Log Helpers */
@@ -997,10 +1051,11 @@ button:disabled {
   align-items: center;
   justify-content: space-between;
   gap: 16px;
-  border: 1px solid rgba(19, 43, 29, 0.25);
-  background: var(--surface);
+  border: 1px solid var(--forest);
+  background: var(--forest);
+  color: #ffffff;
   border-radius: 12px;
-  padding: 12px 16px;
+  padding: 14px 18px;
 }
 
 .modal-backdrop {

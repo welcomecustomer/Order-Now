@@ -1,4 +1,4 @@
-
+(() => {
   const STORE_KEY = 'order_now_standalone_store_v3';
   const SESSION_KEY = 'order_now_active_session_id';
   const CUSTOMER_KEY = 'order_now_active_customer_id';
@@ -96,7 +96,7 @@
     },
   ];
 
-  const TABLES = [
+  const DEFAULT_TABLES = [
     { number: 1, label: 'Table 01', seats: 2, zone: 'Window' },
     { number: 2, label: 'Table 02', seats: 2, zone: 'Window' },
     { number: 3, label: 'Table 03', seats: 4, zone: 'Main Hall' },
@@ -115,6 +115,10 @@
 
   function makeId(prefix) {
     return `${prefix}_${Math.random().toString(36).slice(2, 9)}_${Date.now().toString(36)}`;
+  }
+
+  function padTable(num) {
+    return String(num).padStart(2, '0');
   }
 
   function isSafeImageSource(value) {
@@ -141,6 +145,7 @@
   function createDefaultStore() {
     return {
       menuItems: DEFAULT_MENU_ITEMS.map((m) => ({ ...m })),
+      tables: DEFAULT_TABLES.map((t) => ({ ...t })),
       customers: [
         {
           id: 'cust_ines',
@@ -212,6 +217,9 @@
       if (!Array.isArray(parsed.menuItems)) {
         parsed.menuItems = DEFAULT_MENU_ITEMS.map((m) => ({ ...m }));
       }
+      if (!Array.isArray(parsed.tables) || parsed.tables.length === 0) {
+        parsed.tables = DEFAULT_TABLES.map((t) => ({ ...t }));
+      }
       return parsed;
     } catch {
       return createDefaultStore();
@@ -222,6 +230,20 @@
     localStorage.setItem(STORE_KEY, JSON.stringify(nextStore));
     if (channel) {
       channel.postMessage({ type: 'sync', event: broadcastEvent || null });
+    }
+  }
+
+  function firePhoneNotification(title, body) {
+    if (
+      typeof window !== 'undefined' &&
+      'Notification' in window &&
+      Notification.permission === 'granted'
+    ) {
+      try {
+        new Notification(title, { body });
+      } catch {
+        // Ignore restricted iframe notification error
+      }
     }
   }
 
@@ -237,7 +259,7 @@
     showNewMenuForm: false,
     customerTab: urlParams.get('view') === 'wallet' ? 'wallet' : urlParams.get('view') === 'order' ? 'order' : 'guest',
     staffTab: 'floor',
-    scannedTableNumber: Number.isInteger(initialTable) && initialTable >= 1 && initialTable <= 10 ? initialTable : 4,
+    scannedTableNumber: Number.isInteger(initialTable) && initialTable >= 1 ? initialTable : 1,
     activeSessionId: localStorage.getItem(SESSION_KEY),
     activeCustomerId: localStorage.getItem(CUSTOMER_KEY),
     categoryFilter: 'All',
@@ -247,6 +269,8 @@
     retentionFeedback: null,
     customRetentionMsg: 'Would you like to visit us today?',
     banner: null,
+    prepMinutesDraft: {},
+    countdownIntervalId: null,
     formState: {
       name: '',
       phone: '',
@@ -255,16 +279,57 @@
     },
   };
 
+  function handleSyncEvent(ev) {
+    if (!ev) return;
+    if (ev.type === 'session:verified' && !ui.isStaffMode && ev.sessionId === ui.activeSessionId) {
+      ui.banner = {
+        title: `Table ${padTable(ev.tableNumber)} Verified`,
+        body: 'Your server confirmed your table. The menu is unlocked and visit points were added.',
+      };
+      firePhoneNotification('Order Now Verified', `Table ${padTable(ev.tableNumber)} is unlocked.`);
+    } else if (ev.type === 'order:updated' && !ui.isStaffMode && ev.sessionId === ui.activeSessionId) {
+      if (ev.status === 'preparing') {
+        const mins = ev.estimatedMinutes || 15;
+        ui.banner = {
+          title: 'They are preparing your order',
+          body: `It will be done in ${mins} ${mins === 1 ? 'minute' : 'minutes'}.`,
+        };
+        firePhoneNotification('Order Now · Preparing Order', `It will be done in ${mins} minutes.`);
+      } else if (ev.status === 'served') {
+        ui.banner = {
+          title: `Table ${padTable(ev.tableNumber)} · Order Served`,
+          body: 'Your order is ready and served! You can order more anytime or view your Wallet Pass.',
+        };
+        firePhoneNotification('Order Now · Order Served', 'Your order is ready!');
+      }
+    } else if (ev.type === 'notification:sent') {
+      if (ui.isStaffMode || ev.customerId === ui.activeCustomerId) {
+        ui.banner = {
+          title: `${ev.customerName} · ${ev.title}`,
+          body: ev.message,
+          actionLabel: ui.isStaffMode ? null : 'Open Wallet',
+        };
+        firePhoneNotification(ev.title, ev.message);
+      }
+    } else if (ev.type === 'notification:batch' && Array.isArray(ev.items)) {
+      const match = ui.isStaffMode
+        ? ev.items[0]
+        : ev.items.find((n) => n.customerId === ui.activeCustomerId);
+      if (match) {
+        ui.banner = {
+          title: ui.isStaffMode ? `${ev.items.length} Return Alerts Sent` : match.title,
+          body: match.message,
+          actionLabel: ui.isStaffMode ? null : 'Open Wallet',
+        };
+        firePhoneNotification(match.title, match.message);
+      }
+    }
+  }
+
   if (channel) {
     channel.onmessage = (evt) => {
       ui.store = loadStore();
-      const ev = evt.data && evt.data.event;
-      if (ev && ev.type === 'session:verified' && !ui.isStaffMode && ev.sessionId === ui.activeSessionId) {
-        ui.banner = {
-          title: `Table ${String(ev.tableNumber).padStart(2, '0')} Verified`,
-          body: 'Your server confirmed your table. The menu is unlocked and visit points were added.',
-        };
-      }
+      handleSyncEvent(evt.data && evt.data.event);
       render();
     };
   }
@@ -284,12 +349,14 @@
       .replace(/"/g, '&quot;');
   }
 
-  function padTable(num) {
-    return String(num).padStart(2, '0');
-  }
-
   function daysAway(iso) {
     return Math.max(0, Math.floor((Date.now() - new Date(iso).getTime()) / 86400000));
+  }
+
+  function getTables() {
+    return Array.isArray(ui.store.tables) && ui.store.tables.length > 0
+      ? ui.store.tables
+      : DEFAULT_TABLES;
   }
 
   function getActiveSession() {
@@ -306,6 +373,15 @@
       return ui.store.customers.find((c) => c.id === ui.activeCustomerId) || null;
     }
     return null;
+  }
+
+  function getActiveWaitingOrder(sess) {
+    if (!sess) return null;
+    return (
+      ui.store.orders.find(
+        (o) => o.sessionId === sess.id && (o.status === 'placed' || o.status === 'preparing')
+      ) || null
+    );
   }
 
   function isStaffCredentials(name, phone) {
@@ -336,16 +412,17 @@
     const primaryBtn = document.getElementById('header-primary-btn');
     const sess = getActiveSession();
     const cust = getActiveCustomer();
-    const isVerified = sess && sess.status === 'verified';
+    const isVerified = Boolean(sess && sess.status === 'verified');
+    const waitingOrder = getActiveWaitingOrder(sess);
     const totalCart = ui.cart.reduce((s, e) => s + e.quantity, 0);
-    const menuLabel = isVerified ? 'Table Menu' : 'Table Check-In';
+    const menuLabel = waitingOrder ? 'Order Status' : isVerified ? 'Table Menu' : 'Table Check-In';
     const orderLabel = totalCart > 0 ? `My Order (${totalCart})` : 'My Order';
 
     if (ui.isStaffMode) {
       const items = [
         { id: 'floor', label: 'Check-ins & Orders' },
         { id: 'retention', label: '4-Day Retention' },
-        { id: 'qrs', label: 'Table QRs' },
+        { id: 'qrs', label: 'Universal QR' },
         { id: 'menu', label: 'Edit the Menu' },
       ];
       desktopNav.innerHTML = items
@@ -363,7 +440,7 @@
       primaryBtn.textContent = 'Exit Staff Desk';
     } else {
       const items = [{ id: 'guest', label: menuLabel }];
-      if (isVerified) items.push({ id: 'order', label: orderLabel });
+      if (isVerified && !waitingOrder) items.push({ id: 'order', label: orderLabel });
       if (cust) items.push({ id: 'wallet', label: 'Wallet Pass' });
 
       desktopNav.innerHTML = items
@@ -378,7 +455,7 @@
             `<button type="button" class="mobile-tab ${ui.customerTab === t.id ? 'active' : ''}" data-customer-tab="${t.id}">${t.label}</button>`
         )
         .join('');
-      primaryBtn.textContent = isVerified ? `Table ${padTable(sess.tableNumber)} Active` : 'Scan Table QR';
+      primaryBtn.textContent = isVerified ? `Table ${padTable(sess.tableNumber)} Active` : 'Choose Table';
     }
 
     document.querySelectorAll('[data-customer-tab]').forEach((btn) => {
@@ -405,7 +482,13 @@
         ui.customerTab = 'guest';
         render();
       } else {
-        openQrModal();
+        ui.customerTab = 'guest';
+        render();
+        const sel = document.getElementById('table-select');
+        if (sel) {
+          sel.focus();
+          sel.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        }
       }
     };
   }
@@ -419,12 +502,27 @@
     wrap.innerHTML = `
       <div class="live-banner">
         <div>
-          <p class="meta-label" style="font-weight:600;color:var(--ink)">${esc(ui.banner.title)}</p>
-          <p class="muted-copy" style="margin-top:2px">${esc(ui.banner.body)}</p>
+          <p class="meta-label" style="font-weight:600;color:#ffffff">${esc(ui.banner.title)}</p>
+          <p class="muted-copy" style="margin-top:2px;color:rgba(255,255,255,0.9)">${esc(ui.banner.body)}</p>
         </div>
-        <button type="button" id="dismiss-banner-btn" class="icon-btn" aria-label="Dismiss">✕</button>
+        <div style="display:flex;align-items:center;gap:8px;flex-shrink:0">
+          ${
+            ui.banner.actionLabel
+              ? `<button type="button" id="banner-action-btn" class="btn-outline" style="height:34px;border-color:#ffffff;color:var(--forest);background:#ffffff;font-weight:600">${esc(ui.banner.actionLabel)}</button>`
+              : ''
+          }
+          <button type="button" id="dismiss-banner-btn" class="icon-btn" style="background:rgba(255,255,255,0.14);border-color:rgba(255,255,255,0.3);color:#ffffff" aria-label="Dismiss">✕</button>
+        </div>
       </div>
     `;
+    const actionBtn = document.getElementById('banner-action-btn');
+    if (actionBtn) {
+      actionBtn.onclick = () => {
+        ui.customerTab = 'wallet';
+        ui.banner = null;
+        render();
+      };
+    }
     document.getElementById('dismiss-banner-btn').onclick = () => {
       ui.banner = null;
       renderBanner();
@@ -432,29 +530,33 @@
   }
 
   function renderCheckInView(root) {
+    const tables = getTables();
+    if (!tables.some((t) => t.number === ui.scannedTableNumber)) {
+      ui.scannedTableNumber = tables[0].number;
+    }
     const staffTyped = isStaffCredentials(ui.formState.name, ui.formState.phone);
+
     root.innerHTML = `
       <section class="container-narrow">
         <div class="card">
           <p class="meta-label">Table Check-In · Server Presence Verification</p>
-          <h1 class="page-title">Scan your table QR and verify with your server</h1>
+          <h1 class="page-title">Choose your table and verify with your server</h1>
           <p class="muted-copy">
-            Enter your name, phone number, and table number to unlock the menu and your Loyalty Wallet.
+            Enter your table number, name, and phone number to unlock the menu and your Loyalty Wallet.
           </p>
 
           <form id="checkin-form" class="form-stack">
             <div id="table-party-grid" class="grid-2 ${staffTyped ? 'dimmed-fields' : ''}">
               <div>
                 <label class="field-label" for="table-select">Table Number</label>
-                <div class="field-row">
-                  <select id="table-select" class="select font-mono" ${staffTyped ? 'disabled' : ''}>
-                    ${TABLES.map(
+                <select id="table-select" class="select font-mono" ${staffTyped ? 'disabled' : ''}>
+                  ${tables
+                    .map(
                       (t) =>
-                        `<option value="${t.number}" ${t.number === ui.scannedTableNumber ? 'selected' : ''}>${t.label} — ${t.zone} (${t.seats} seats)</option>`
-                    ).join('')}
-                  </select>
-                  <button type="button" id="open-scan-modal-btn" class="btn-outline" ${staffTyped ? 'disabled' : ''}>Scan</button>
-                </div>
+                        `<option value="${t.number}" ${t.number === ui.scannedTableNumber ? 'selected' : ''}>${t.label} — ${esc(t.zone)} (${t.seats} seats)</option>`
+                    )
+                    .join('')}
+                </select>
               </div>
               <div>
                 <label class="field-label" for="party-size">Guests at Table</label>
@@ -500,7 +602,6 @@
     const phoneInput = document.getElementById('guest-phone');
     const tableSelect = document.getElementById('table-select');
     const partySelect = document.getElementById('party-size');
-    const scanBtn = document.getElementById('open-scan-modal-btn');
     const submitBtn = document.getElementById('checkin-submit-btn');
     const tpGrid = document.getElementById('table-party-grid');
 
@@ -510,7 +611,6 @@
       const staffNow = isStaffCredentials(ui.formState.name, ui.formState.phone);
       tableSelect.disabled = staffNow;
       partySelect.disabled = staffNow;
-      scanBtn.disabled = staffNow;
       tpGrid.classList.toggle('dimmed-fields', staffNow);
       submitBtn.textContent = staffNow
         ? 'Enter Server Desk'
@@ -526,7 +626,6 @@
     partySelect.addEventListener('change', () => {
       ui.formState.partySize = Number(partySelect.value);
     });
-    scanBtn.addEventListener('click', openQrModal);
 
     document.getElementById('checkin-form').addEventListener('submit', (e) => {
       e.preventDefault();
@@ -542,10 +641,18 @@
         return;
       }
 
-      if (!enteredName || enteredPhone.length < 6) {
+      if (!enteredName || enteredPhone.length < 5) {
         ui.formState.error = 'Please enter your full name and a valid phone number.';
         render();
         return;
+      }
+
+      if (
+        typeof window !== 'undefined' &&
+        'Notification' in window &&
+        Notification.permission === 'default'
+      ) {
+        Notification.requestPermission().catch(() => {});
       }
 
       const normalizedPhone = enteredPhone.replace(/\s+/g, '');
@@ -662,15 +769,120 @@
     };
   }
 
+  function renderOrderWaitingView(root, sess, order) {
+    const estMins = order.estimatedMinutes || 15;
+    const isPreparing = order.status === 'preparing';
+
+    function formatRemaining() {
+      if (!isPreparing || !order.preparingStartedAt) return '';
+      const target = new Date(order.preparingStartedAt).getTime() + estMins * 60000;
+      const diff = Math.max(0, Math.floor((target - Date.now()) / 1000));
+      if (diff <= 0) return 'Ready any moment now';
+      const mm = Math.floor(diff / 60);
+      const ss = diff % 60;
+      return `${String(mm).padStart(2, '0')}:${String(ss).padStart(2, '0')} remaining`;
+    }
+
+    root.innerHTML = `
+      <section class="container-medium" style="max-width:680px">
+        <div class="card">
+          <div class="pending-head">
+            <div>
+              <p class="meta-label" style="color:var(--forest);font-weight:600">Order Sent · Table ${padTable(sess.tableNumber)}</p>
+              <h1 class="page-title">${isPreparing ? 'They are preparing your order' : 'Waiting for Kitchen Confirmation'}</h1>
+            </div>
+            <div class="lock-badge" aria-hidden="true">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <circle cx="12" cy="12" r="9" />
+                <path d="M12 7v5l3 2" />
+              </svg>
+            </div>
+          </div>
+
+          <div class="stat-grid-3">
+            <div class="stat-box">
+              <p class="meta-label">Table</p>
+              <p class="stat-value font-mono" style="color:var(--forest)">#${padTable(sess.tableNumber)}</p>
+            </div>
+            <div class="stat-box">
+              <p class="meta-label">Guest</p>
+              <p class="stat-value">${esc(sess.customerName)}</p>
+            </div>
+            <div class="stat-box">
+              <p class="meta-label">Estimated Time</p>
+              <p class="stat-value font-mono" style="color:var(--forest)">${isPreparing ? `${estMins} minutes` : 'Pending...'}</p>
+            </div>
+          </div>
+
+          <div class="wait-box">
+            <div class="watch-loader">
+              <div class="watch-ring"></div>
+              <svg class="watch-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                <circle cx="12" cy="12" r="9" />
+                <path d="M12 7v5l3 2" />
+              </svg>
+            </div>
+            ${
+              isPreparing
+                ? `
+                  <p class="wait-en">They are preparing your order.</p>
+                  <p class="wait-fr" style="color:var(--forest);font-weight:600">It will be done in ${estMins} ${estMins === 1 ? 'minute' : 'minutes'}.</p>
+                  <p id="order-countdown-label" class="font-mono meta-label" style="margin-top:8px">${esc(formatRemaining())}</p>
+                `
+                : `
+                  <p class="wait-en">Your order has been sent to the cashier &amp; kitchen.</p>
+                  <p class="wait-fr">Please wait a moment while they confirm preparation time.</p>
+                `
+            }
+          </div>
+
+          <div style="margin-top:16px;padding:14px;border-radius:12px;border:1px solid var(--border);background:var(--bg)">
+            <p class="meta-label" style="font-weight:600">Items in your active order</p>
+            <ul style="margin:8px 0 0;padding:0;list-style:none;font-size:13px">
+              ${order.items
+                .map(
+                  (it) => `
+                    <li style="display:flex;justify-content:space-between;margin-top:4px">
+                      <span>${it.quantity}× ${esc(it.name)} ${it.redeemedWithPoints ? '<strong style="color:var(--amber)">(Bought with Points)</strong>' : ''}</span>
+                      <span class="font-mono meta-label">${it.redeemedWithPoints ? `-${it.pointsSpent} pts` : `${(it.unitPrice * it.quantity).toFixed(2)} TND`}</span>
+                    </li>
+                  `
+                )
+                .join('')}
+            </ul>
+          </div>
+
+          <div style="margin-top:20px;padding-top:16px;border-top:1px solid var(--border);display:flex;justify-content:space-between;flex-wrap:wrap;gap:12px;">
+            <button type="button" id="waiting-leave-table" class="btn-outline">Leave Table</button>
+            <button type="button" id="waiting-open-wallet" class="btn-forest" style="width:auto">View My Wallet Pass</button>
+          </div>
+        </div>
+      </section>
+    `;
+
+    if (isPreparing) {
+      ui.countdownIntervalId = window.setInterval(() => {
+        const el = document.getElementById('order-countdown-label');
+        if (el) el.textContent = formatRemaining();
+      }, 1000);
+    }
+
+    document.getElementById('waiting-leave-table').onclick = resetSession;
+    document.getElementById('waiting-open-wallet').onclick = () => {
+      ui.customerTab = 'wallet';
+      render();
+    };
+  }
+
   function renderRejectedView(root, sess) {
     root.innerHTML = `
       <section class="container-medium" style="max-width:640px">
         <div class="card">
           <h1 class="page-title" style="font-size:24px">Table ${sess.tableNumber} could not be confirmed</h1>
           <p class="muted-copy">
-            Our floor server marked Table ${sess.tableNumber} as unoccupied. Please check the table number on your stand and scan again.
+            Our floor server marked Table ${sess.tableNumber} as unoccupied. Please choose your correct table number and check in again.
           </p>
-          <button type="button" id="rejected-reset-btn" class="btn-forest" style="width:auto;margin-top:20px">Scan Correct Table</button>
+          <button type="button" id="rejected-reset-btn" class="btn-forest" style="width:auto;margin-top:20px">Choose Correct Table</button>
         </div>
       </section>
     `;
@@ -809,7 +1021,7 @@
           ui.cart.push({ item, quantity: 1, redeemedWithPoints: isFree });
         }
         ui.addedNotice = isFree
-          ? `Added Free ${item.name} to My Order.`
+          ? `Added Free ${item.name} (Points) to My Order.`
           : `Added ${item.name} to My Order.`;
         render();
       });
@@ -827,8 +1039,14 @@
       (s, e) => s + (e.redeemedWithPoints ? e.item.pointsCost * e.quantity : 0),
       0
     );
+    const availablePts = (cust ? cust.points : 0) - pointsSpent;
     const rates = getEarnRates(cust ? cust.tier : 'Guest');
     const pointsEarn = Math.round(cashTotal * rates.ptsPerTnd);
+    const pointRewards = ui.store.menuItems.filter((m) =>
+      m.walletEligible !== undefined
+        ? m.walletEligible
+        : m.category === 'Drinks' || m.category === 'Patisserie'
+    );
 
     root.innerHTML = `
       <section class="container-medium">
@@ -841,74 +1059,113 @@
         </div>
 
         <div class="order-layout">
-          <div class="card">
-            <div style="display:flex;justify-content:space-between;align-items:center;padding-bottom:14px;border-bottom:1px solid var(--border)">
-              <h2 class="font-display" style="margin:0;font-size:20px">Current Order Tray</h2>
-              <span class="font-mono meta-label">${totalCart} ${totalCart === 1 ? 'item' : 'items'}</span>
+          <div style="display:flex;flex-direction:column;gap:20px">
+            <div class="card">
+              <div style="display:flex;justify-content:space-between;align-items:center;padding-bottom:14px;border-bottom:1px solid var(--border)">
+                <h2 class="font-display" style="margin:0;font-size:20px">Current Order Tray</h2>
+                <span class="font-mono meta-label">${totalCart} ${totalCart === 1 ? 'item' : 'items'}</span>
+              </div>
+
+              ${
+                ui.cart.length === 0
+                  ? `<div style="padding:32px 0;text-align:center">
+                       <p class="muted-copy">Your order tray is empty. Browse the menu or buy a reward with your points below.</p>
+                       <button type="button" id="empty-browse-btn" class="btn-forest" style="width:auto;margin-top:16px">Browse Table Menu</button>
+                     </div>`
+                  : `<div>
+                       ${ui.cart
+                         .map(
+                           (e, idx) => `
+                             <div class="tray-row">
+                               <div class="tray-item-left">
+                                 <img src="${esc(isSafeImageSource(e.item.image) ? e.item.image : './images/dish_mezze_flatbread.jpg')}" alt="${esc(e.item.name)}" class="tray-thumb" />
+                                 <div>
+                                   <p style="margin:0;font-size:14px;font-weight:600">${esc(e.item.name)}</p>
+                                   <p class="font-mono meta-label">
+                                     ${
+                                       e.redeemedWithPoints
+                                         ? `Bought with Points · -${e.item.pointsCost * e.quantity} pts`
+                                         : `${(e.item.price * e.quantity).toFixed(2)} TND`
+                                     }
+                                   </p>
+                                 </div>
+                               </div>
+                               <div class="qty-controls">
+                                 <button type="button" class="qty-btn" data-qty-idx="${idx}" data-delta="-1">${e.quantity === 1 ? '✕' : '−'}</button>
+                                 <span class="font-mono" style="width:22px;text-align:center;font-weight:600">${e.quantity}</span>
+                                 <button type="button" class="qty-btn" data-qty-idx="${idx}" data-delta="1">+</button>
+                               </div>
+                             </div>
+                           `
+                         )
+                         .join('')}
+                       <div style="margin-top:16px;display:flex;flex-direction:column;gap:8px;font-size:14px">
+                         <div style="display:flex;justify-content:space-between">
+                           <span class="meta-label">Total Due</span>
+                           <strong class="font-mono">${cashTotal.toFixed(2)} TND</strong>
+                         </div>
+                         ${
+                           pointsSpent > 0
+                             ? `<div style="display:flex;justify-content:space-between">
+                                  <span class="meta-label">Points Redeemed</span>
+                                  <span class="font-mono">-${pointsSpent} pts</span>
+                                </div>`
+                             : ''
+                         }
+                         ${
+                           pointsEarn > 0
+                             ? `<div style="display:flex;justify-content:space-between;color:var(--green)">
+                                  <span>Points You Earn</span>
+                                  <strong class="font-mono">+${pointsEarn} pts</strong>
+                                </div>`
+                             : ''
+                         }
+                         <button type="button" id="send-kitchen-btn" class="btn-forest" style="margin-top:10px">Send Order to Kitchen</button>
+                       </div>
+                     </div>`
+              }
+
+              ${
+                ui.orderFeedback
+                  ? `<p style="margin-top:14px;padding:10px 14px;border-radius:10px;border:1px solid rgba(19,43,29,0.2);background:var(--bg);font-size:12px;font-weight:600;color:var(--forest)">${esc(ui.orderFeedback)}</p>`
+                  : ''
+              }
             </div>
 
             ${
-              ui.cart.length === 0
-                ? `<div style="padding:32px 0;text-align:center">
-                     <p class="muted-copy">Your order tray is empty. Browse the menu or redeem points from your Wallet Pass.</p>
-                     <button type="button" id="empty-browse-btn" class="btn-forest" style="width:auto;margin-top:16px">Browse Table Menu</button>
-                   </div>`
-                : `<div>
-                     ${ui.cart
-                       .map(
-                         (e, idx) => `
-                           <div class="tray-row">
-                             <div class="tray-item-left">
-                               <img src="${esc(isSafeImageSource(e.item.image) ? e.item.image : './images/dish_mezze_flatbread.jpg')}" alt="${esc(e.item.name)}" class="tray-thumb" />
-                               <div>
-                                 <p style="margin:0;font-size:14px;font-weight:600">${esc(e.item.name)}</p>
-                                 <p class="font-mono meta-label">
-                                   ${
-                                     e.redeemedWithPoints
-                                       ? `Free Reward · -${e.item.pointsCost * e.quantity} pts`
-                                       : `${(e.item.price * e.quantity).toFixed(2)} TND`
-                                   }
-                                 </p>
-                               </div>
-                             </div>
-                             <div class="qty-controls">
-                               <button type="button" class="qty-btn" data-qty-idx="${idx}" data-delta="-1">${e.quantity === 1 ? '✕' : '−'}</button>
-                               <span class="font-mono" style="width:22px;text-align:center;font-weight:600">${e.quantity}</span>
-                               <button type="button" class="qty-btn" data-qty-idx="${idx}" data-delta="1">+</button>
-                             </div>
-                           </div>
-                         `
-                       )
-                       .join('')}
-                     <div style="margin-top:16px;display:flex;flex-direction:column;gap:8px;font-size:14px">
-                       <div style="display:flex;justify-content:space-between">
-                         <span class="meta-label">Total Due</span>
-                         <strong class="font-mono">${cashTotal.toFixed(2)} TND</strong>
-                       </div>
-                       ${
-                         pointsSpent > 0
-                           ? `<div style="display:flex;justify-content:space-between">
-                                <span class="meta-label">Points Redeemed</span>
-                                <span class="font-mono">-${pointsSpent} pts</span>
-                              </div>`
-                           : ''
-                       }
-                       ${
-                         pointsEarn > 0
-                           ? `<div style="display:flex;justify-content:space-between;color:var(--green)">
-                                <span>Points You Earn</span>
-                                <strong class="font-mono">+${pointsEarn} pts</strong>
-                              </div>`
-                           : ''
-                       }
-                       <button type="button" id="send-kitchen-btn" class="btn-forest" style="margin-top:10px">Send Order to Kitchen</button>
-                     </div>
-                   </div>`
-            }
-
-            ${
-              ui.orderFeedback
-                ? `<p style="margin-top:14px;padding:10px 14px;border-radius:10px;border:1px solid rgba(19,43,29,0.2);background:var(--bg);font-size:12px;font-weight:600;color:var(--forest)">${esc(ui.orderFeedback)}</p>`
+              pointRewards.length > 0
+                ? `
+                  <div class="card">
+                    <div style="display:flex;justify-content:space-between;align-items:center;padding-bottom:12px;border-bottom:1px solid var(--border)">
+                      <h2 class="font-display" style="margin:0;font-size:19px">Buy with Points</h2>
+                      <span class="font-mono meta-label" style="color:var(--forest);font-weight:600">${availablePts} pts available</span>
+                    </div>
+                    <p class="muted-copy" style="font-size:12px">Items below can be bought with your points and added straight to your order.</p>
+                    <div class="points-rewards-grid">
+                      ${pointRewards
+                        .map((item) => {
+                          const canAfford = availablePts >= item.pointsCost;
+                          const safeImg = isSafeImageSource(item.image) ? item.image : './images/drink_mint_citrus.jpg';
+                          return `
+                            <div style="border:1px solid var(--border);border-radius:12px;background:var(--bg);padding:12px;display:flex;flex-direction:column;justify-content:space-between;gap:10px">
+                              <div style="display:flex;align-items:center;gap:10px">
+                                <img src="${esc(safeImg)}" alt="${esc(item.name)}" style="width:54px;height:54px;border-radius:8px;object-fit:cover;flex-shrink:0" />
+                                <div style="min-width:0">
+                                  <p style="margin:0;font-size:11px;font-weight:600;color:var(--amber)">Bought with Points</p>
+                                  <p style="margin:2px 0 0;font-size:13px;font-weight:600">${esc(item.name)}</p>
+                                  <p class="font-mono meta-label">${item.pointsCost} pts</p>
+                                </div>
+                              </div>
+                              <button type="button" class="btn-forest-sm" style="width:100%" data-order-pts-add="${esc(item.id)}" ${canAfford ? '' : 'disabled'}>
+                                ${canAfford ? `Add Free (${item.pointsCost} pts)` : `Need ${item.pointsCost} pts`}
+                              </button>
+                            </div>
+                          `;
+                        })
+                        .join('')}
+                    </div>
+                  </div>
+                `
                 : ''
             }
           </div>
@@ -917,22 +1174,24 @@
             <h2 class="font-display" style="margin:0;padding-bottom:14px;border-bottom:1px solid var(--border);font-size:20px">Sent Kitchen Orders</h2>
             ${
               sessionOrders.length === 0
-                ? `<p class="muted-copy" style="padding:20px 0">Orders you send or redeem from your Wallet Pass appear live here.</p>`
+                ? `<p class="muted-copy" style="padding:20px 0">Orders you send to the kitchen appear live here.</p>`
                 : sessionOrders
                     .map(
                       (o) => `
                         <div style="padding:14px 0;border-bottom:1px solid var(--border)">
                           <div style="display:flex;justify-content:space-between;font-size:12px">
                             <span class="font-mono meta-label">${new Date(o.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</span>
-                            <strong style="text-transform:capitalize;color:${o.status === 'served' ? 'var(--green)' : 'var(--forest)'}">${esc(o.status)}</strong>
+                            <strong style="text-transform:capitalize;color:${o.status === 'served' ? 'var(--green)' : 'var(--forest)'}">
+                              ${o.status === 'preparing' && o.estimatedMinutes ? `Preparing (${o.estimatedMinutes}m)` : esc(o.status)}
+                            </strong>
                           </div>
                           <ul style="margin:8px 0 0;padding:0;list-style:none;font-size:12px;color:var(--muted)">
                             ${o.items
                               .map(
                                 (it) =>
                                   `<li style="display:flex;justify-content:space-between;margin-top:4px">
-                                     <span>${it.quantity}× ${esc(it.name)} ${it.redeemedWithPoints ? '<strong style="color:var(--amber)">(Free Wallet)</strong>' : ''}</span>
-                                     <span class="font-mono">${it.redeemedWithPoints ? 'FREE' : `${(it.unitPrice * it.quantity).toFixed(2)} TND`}</span>
+                                     <span>${it.quantity}× ${esc(it.name)} ${it.redeemedWithPoints ? '<strong style="color:var(--amber)">(Points)</strong>' : ''}</span>
+                                     <span class="font-mono">${it.redeemedWithPoints ? 'POINTS' : `${(it.unitPrice * it.quantity).toFixed(2)} TND`}</span>
                                    </li>`
                               )
                               .join('')}
@@ -958,6 +1217,20 @@
         render();
       };
     }
+
+    document.querySelectorAll('[data-order-pts-add]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const item = ui.store.menuItems.find((m) => m.id === btn.getAttribute('data-order-pts-add'));
+        if (!item || availablePts < item.pointsCost) return;
+        const existing = ui.cart.find((e) => e.item.id === item.id && e.redeemedWithPoints === true);
+        if (existing) {
+          existing.quantity += 1;
+        } else {
+          ui.cart.push({ item, quantity: 1, redeemedWithPoints: true });
+        }
+        render();
+      });
+    });
 
     document.querySelectorAll('[data-qty-idx]').forEach((btn) => {
       btn.addEventListener('click', () => {
@@ -998,6 +1271,8 @@
           pointsEarned: pointsEarn,
           pointsSpent,
           status: 'placed',
+          estimatedMinutes: null,
+          preparingStartedAt: null,
           createdAt: new Date().toISOString(),
         };
         cust.points = cust.points - pointsSpent + pointsEarn;
@@ -1017,16 +1292,17 @@
           cust.history.unshift({
             id: makeId('hist'),
             type: 'redeemed',
-            points: pointsSpent,
-            description: `Free reward item at Table ${padTable(sess.tableNumber)}`,
+            points: -pointsSpent,
+            description: `Bought reward items with points at Table ${padTable(sess.tableNumber)}`,
             createdAt: new Date().toISOString(),
           });
         }
         ui.store.orders.unshift(order);
         ui.cart = [];
         ui.addedNotice = null;
-        ui.orderFeedback = 'Order sent to your server and kitchen.';
-        saveStore(ui.store, { type: 'order:placed' });
+        ui.orderFeedback = null;
+        ui.customerTab = 'guest';
+        saveStore(ui.store, { type: 'order:placed', sessionId: sess.id });
         render();
       };
     }
@@ -1038,7 +1314,7 @@
         <section class="container-medium" style="max-width:640px">
           <div class="card" style="text-align:center;padding:36px">
             <h1 class="page-title">Your Digital Loyalty Wallet</h1>
-            <p class="muted-copy">Scan a table QR and sign in with your name and phone number to open your Wallet Pass.</p>
+            <p class="muted-copy">Check in with your name and phone number at any table to open your Wallet Pass.</p>
             <button type="button" id="wallet-go-checkin" class="btn-forest" style="width:auto;margin-top:18px">Go to Table Check-In</button>
           </div>
         </section>
@@ -1058,6 +1334,14 @@
     );
     const stamps = cust.visitsCount % 5;
     const isVerified = Boolean(sess && sess.status === 'verified');
+    const waitingOrder = getActiveWaitingOrder(sess);
+    const canSpendPoints = isVerified && !waitingOrder;
+    const pointsInCart = ui.cart.reduce(
+      (s, e) => s + (e.redeemedWithPoints ? e.item.pointsCost * e.quantity : 0),
+      0
+    );
+    const availablePts = cust.points - pointsInCart;
+    const notifPerm = typeof window !== 'undefined' && 'Notification' in window ? Notification.permission : 'unsupported';
 
     root.innerHTML = `
       <section class="container">
@@ -1066,7 +1350,12 @@
             <p class="meta-label">Digital Loyalty Wallet Pass</p>
             <h1 class="page-title">${esc(cust.name)}</h1>
           </div>
-          <p class="meta-label font-mono">Pass ${esc(cust.passCode)} · ${esc(cust.tier)} Tier</p>
+          <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap">
+            <p class="meta-label font-mono">Pass ${esc(cust.passCode)} · ${esc(cust.tier)} Tier</p>
+            <button type="button" id="enable-phone-alerts-btn" class="btn-outline" style="height:36px;font-size:12px">
+              ${notifPerm === 'granted' ? 'Phone Alerts Enabled' : 'Enable Phone Alerts'}
+            </button>
+          </div>
         </div>
 
         <div class="wallet-grid">
@@ -1075,7 +1364,7 @@
               <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:14px">
                 <div>
                   <p style="margin:0;font-size:11px;letter-spacing:0.18em;opacity:0.78">ORDER NOW PASS</p>
-                  <p class="font-display" style="margin:8px 0 0;font-size:28px;font-weight:600">${cust.points} pts</p>
+                  <p class="font-display" style="margin:8px 0 0;font-size:28px;font-weight:600">${availablePts} pts</p>
                   <p style="margin:4px 0 0;font-size:12px;opacity:0.85">${cust.visitsCount} verified visits · ${esc(cust.tier)}</p>
                 </div>
                 <div id="wallet-pass-qr" class="wallet-qr-box"></div>
@@ -1094,12 +1383,12 @@
               </div>
             </div>
 
-            <div class="card">
-              <h2 class="font-display" style="margin:0 0 10px;font-size:18px">Claimed Free Vouchers</h2>
-              ${
-                cust.vouchers.length === 0
-                  ? '<p class="muted-copy">Redeem a free item to send it to My Order or save a voucher.</p>'
-                  : cust.vouchers
+            ${
+              cust.vouchers.length > 0
+                ? `
+                  <div class="card">
+                    <h2 class="font-display" style="margin:0 0 10px;font-size:18px">Saved Reward Vouchers</h2>
+                    ${cust.vouchers
                       .map(
                         (v) => `
                           <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;padding:10px 0;border-bottom:1px solid var(--border)">
@@ -1108,25 +1397,42 @@
                               <p class="font-mono meta-label">${esc(v.code)} · ${v.pointsSpent} pts</p>
                             </div>
                             ${
-                              v.status === 'active' && isVerified
+                              v.status === 'active' && canSpendPoints
                                 ? `<button type="button" class="btn-forest-sm" data-apply-voucher="${esc(v.id)}">Send to My Order</button>`
-                                : `<span style="font-size:12px;font-weight:600;color:${v.status === 'used' ? 'var(--muted)' : 'var(--green)'}">${v.status === 'used' ? 'Sent to Order' : 'Ready'}</span>`
+                                : `<span style="font-size:12px;font-weight:600;color:${v.status === 'used' ? 'var(--muted)' : 'var(--green)'}">${v.status === 'used' ? 'Sent to Order' : 'Wait for Menu'}</span>`
                             }
                           </div>
                         `
                       )
-                      .join('')
-              }
-            </div>
+                      .join('')}
+                  </div>
+                `
+                : ''
+            }
           </div>
 
           <div style="display:flex;flex-direction:column;gap:20px">
             <div class="card">
-              <h2 class="font-display" style="margin:0 0 14px;font-size:20px">Redeem a Free Drink or Treat</h2>
+              <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:12px">
+                <h2 class="font-display" style="margin:0;font-size:20px">Redeem a Free Drink or Treat</h2>
+                <span class="meta-label">
+                  ${!isVerified ? 'Locked until Table Menu opens' : waitingOrder ? 'Order in progress' : `Adds straight to My Order (Table ${padTable(sess.tableNumber)})`}
+                </span>
+              </div>
+
+              ${
+                !isVerified
+                  ? `<p style="margin:0 0 14px;padding:10px 12px;border-radius:10px;border:1px solid var(--border);background:var(--bg);font-size:12px;color:var(--muted)">Rewards can only be added to My Order after your waiter unlocks your table menu.</p>`
+                  : waitingOrder
+                    ? `<p style="margin:0 0 14px;padding:10px 12px;border-radius:10px;border:1px solid var(--border);background:var(--bg);font-size:12px;color:var(--muted)">Your current order is being prepared. You can redeem rewards again once it is served.</p>`
+                    : ''
+              }
+
               <div style="display:grid;gap:12px;grid-template-columns:repeat(auto-fit,minmax(230px,1fr))">
                 ${rewardItems
                   .map((item) => {
-                    const affordable = cust.points >= item.pointsCost;
+                    const affordable = availablePts >= item.pointsCost;
+                    const disabled = !canSpendPoints || !affordable;
                     const safeImg = isSafeImageSource(item.image) ? item.image : './images/drink_mint_citrus.jpg';
                     return `
                       <div style="border:1px solid var(--border);border-radius:12px;padding:12px;display:flex;flex-direction:column;justify-content:space-between;gap:10px">
@@ -1138,8 +1444,8 @@
                             <p class="font-mono meta-label" style="margin-top:2px">${item.pointsCost} pts · Val ${Number(item.price).toFixed(2)} TND</p>
                           </div>
                         </div>
-                        <button type="button" class="btn-forest-sm" data-redeem-wallet="${esc(item.id)}" ${affordable ? '' : 'disabled'}>
-                          ${isVerified ? `Send Free to My Order (Table ${padTable(sess.tableNumber)})` : 'Claim Voucher'}
+                        <button type="button" class="btn-forest-sm" data-redeem-wallet="${esc(item.id)}" ${disabled ? 'disabled' : ''}>
+                          ${!isVerified ? 'Locked' : waitingOrder ? 'Waiting' : 'Add to My Order'}
                         </button>
                       </div>
                     `;
@@ -1156,9 +1462,9 @@
                       .slice(0, 4)
                       .map(
                         (n) => `
-                          <div style="padding:10px 0;border-bottom:1px solid var(--border)">
-                            <p style="margin:0;font-size:13px;font-weight:600">${esc(n.title)}</p>
-                            <p class="muted-copy" style="margin-top:2px">${esc(n.message)}</p>
+                          <div style="margin-bottom:10px;padding:12px 14px;border-radius:10px;background:var(--forest);color:#ffffff">
+                            <p style="margin:0;font-size:13px;font-weight:600;color:#ffffff">${esc(n.title)}</p>
+                            <p class="muted-copy" style="margin-top:4px;color:rgba(255,255,255,0.9)">${esc(n.message)}</p>
                           </div>
                         `
                       )
@@ -1177,9 +1483,18 @@
       84
     );
 
+    document.getElementById('enable-phone-alerts-btn').onclick = async () => {
+      if (!('Notification' in window)) return;
+      const perm = await Notification.requestPermission();
+      if (perm === 'granted') {
+        firePhoneNotification('Order Now', 'Phone alerts active for 4-day invitations and order updates.');
+      }
+      render();
+    };
+
     document.querySelectorAll('[data-apply-voucher]').forEach((btn) => {
       btn.addEventListener('click', () => {
-        if (!isVerified) return;
+        if (!canSpendPoints) return;
         const vid = btn.getAttribute('data-apply-voucher');
         const voucher = cust.vouchers.find((v) => v.id === vid && v.status === 'active');
         if (!voucher) return;
@@ -1204,81 +1519,43 @@
           pointsEarned: 0,
           pointsSpent: voucher.pointsSpent,
           status: 'placed',
+          estimatedMinutes: null,
+          preparingStartedAt: null,
           createdAt: new Date().toISOString(),
         });
         ui.banner = {
-          title: `Free ${voucher.itemName} Added to My Order`,
-          body: `Sent directly to Table ${padTable(sess.tableNumber)} and Kitchen.`,
+          title: `Free ${voucher.itemName} Sent`,
+          body: `Sent to Table ${padTable(sess.tableNumber)} Kitchen.`,
         };
-        ui.customerTab = 'order';
-        saveStore(ui.store, { type: 'order:placed' });
+        ui.customerTab = 'guest';
+        saveStore(ui.store, { type: 'order:placed', sessionId: sess.id });
         render();
       });
     });
 
     document.querySelectorAll('[data-redeem-wallet]').forEach((btn) => {
       btn.addEventListener('click', () => {
+        if (!canSpendPoints) return;
         const item = ui.store.menuItems.find((m) => m.id === btn.getAttribute('data-redeem-wallet'));
-        if (!item || cust.points < item.pointsCost) return;
-        cust.points -= item.pointsCost;
-        cust.history.unshift({
-          id: makeId('hist'),
-          type: 'redeemed',
-          points: item.pointsCost,
-          description: `Redeemed free ${item.name}`,
-          createdAt: new Date().toISOString(),
-        });
-        if (isVerified) {
-          ui.store.orders.unshift({
-            id: makeId('ord'),
-            sessionId: sess.id,
-            tableNumber: sess.tableNumber,
-            customerId: cust.id,
-            customerName: cust.name,
-            items: [
-              {
-                menuItemId: item.id,
-                name: item.name,
-                quantity: 1,
-                unitPrice: 0,
-                redeemedWithPoints: true,
-                pointsSpent: item.pointsCost,
-              },
-            ],
-            cashTotal: 0,
-            pointsEarned: 0,
-            pointsSpent: item.pointsCost,
-            status: 'placed',
-            createdAt: new Date().toISOString(),
-          });
-          ui.banner = {
-            title: `Free ${item.name} Added to My Order`,
-            body: `Sent straight to Table ${padTable(sess.tableNumber)} from your Wallet.`,
-          };
-          ui.customerTab = 'order';
+        if (!item || availablePts < item.pointsCost) return;
+        const existing = ui.cart.find((e) => e.item.id === item.id && e.redeemedWithPoints === true);
+        if (existing) {
+          existing.quantity += 1;
         } else {
-          const code = `FREE-${Math.random().toString(36).slice(2, 6).toUpperCase()}`;
-          cust.vouchers.unshift({
-            id: makeId('vch'),
-            code,
-            menuItemId: item.id,
-            itemName: item.name,
-            pointsSpent: item.pointsCost,
-            status: 'active',
-            createdAt: new Date().toISOString(),
-          });
-          ui.banner = {
-            title: `Voucher ${code} Ready`,
-            body: `Show this voucher or click "Send to My Order" once seated at your table.`,
-          };
+          ui.cart.push({ item, quantity: 1, redeemedWithPoints: true });
         }
-        saveStore(ui.store, { type: 'reward:redeemed' });
+        ui.banner = {
+          title: `Free ${item.name} Added to My Order`,
+          body: `Bought with ${item.pointsCost} pts. Click "Send Order to Kitchen" when ready.`,
+        };
+        ui.customerTab = 'order';
         render();
       });
     });
   }
 
   function renderStaffDesk(root) {
+    const tables = getTables();
     const pending = ui.store.sessions.filter((s) => s.status === 'pending_verification');
     const verified = ui.store.sessions.filter((s) => s.status === 'verified');
     const dueGuests = ui.store.customers.filter((c) => daysAway(c.lastVisitAt) >= 4);
@@ -1300,7 +1577,7 @@
             </div>
             ${
               pending.length === 0
-                ? `<p class="muted-copy" style="padding:14px 0">No pending QR check-ins right now.</p>`
+                ? `<p class="muted-copy" style="padding:14px 0">No pending check-ins right now.</p>`
                 : pending
                     .map(
                       (s) => `
@@ -1328,32 +1605,36 @@
           <div class="desk-grid">
             <div class="card">
               <div style="display:flex;justify-content:space-between;align-items:center;padding-bottom:12px;border-bottom:1px solid var(--border)">
-                <h2 class="font-display" style="margin:0;font-size:18px">Floor Tables (01–10)</h2>
-                <span class="font-mono meta-label">${verified.length} active</span>
+                <h2 class="font-display" style="margin:0;font-size:18px">Floor Tables (01–${padTable(tables.length)})</h2>
+                <span class="font-mono meta-label">${verified.length} occupied</span>
               </div>
               <div class="tables-grid">
-                ${TABLES.map((t) => {
-                  const occ = verified.find((s) => s.tableNumber === t.number);
-                  const pend = pending.find((s) => s.tableNumber === t.number);
-                  return `
-                    <div class="floor-tile ${occ ? 'occupied' : pend ? 'pending' : ''}">
-                      <div style="display:flex;justify-content:space-between;align-items:center">
-                        <span class="font-mono" style="font-size:13px;font-weight:600">${t.label}</span>
-                        <span class="${occ ? 'status-occupied' : pend ? 'status-pending' : 'status-free'}">
-                          ${occ ? 'Occupied' : pend ? 'Pending' : 'Table is Free'}
-                        </span>
+                ${tables
+                  .map((t) => {
+                    const occ = verified.find((s) => s.tableNumber === t.number);
+                    const pend = pending.find((s) => s.tableNumber === t.number);
+                    return `
+                      <div class="floor-tile ${occ ? 'occupied' : pend ? 'pending' : ''}">
+                        <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:8px">
+                          <div style="min-width:0">
+                            <span class="font-mono" style="font-size:13px;font-weight:600">${esc(t.label)}</span>
+                            <p class="${occ ? 'status-occupied' : pend ? 'status-pending' : 'status-free'}" style="margin:3px 0 0">
+                              ${occ ? 'Occupied' : pend ? 'Pending' : 'Table is Free'}
+                            </p>
+                          </div>
+                          ${
+                            occ
+                              ? `<button type="button" class="free-circle-btn" title="Click to free this table" aria-label="Free ${esc(t.label)}" data-sess-action="close" data-sess-id="${esc(occ.id)}">Free</button>`
+                              : ''
+                          }
+                        </div>
+                        <p style="margin:8px 0 0;font-size:12px;opacity:0.9;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">
+                          ${occ ? esc(occ.customerName) : pend ? esc(pend.customerName) : `${esc(t.zone)} · ${t.seats} seats`}
+                        </p>
                       </div>
-                      <p class="meta-label" style="margin-top:6px">
-                        ${occ ? esc(occ.customerName) : pend ? esc(pend.customerName) : `${t.zone} · ${t.seats} seats`}
-                      </p>
-                      ${
-                        occ
-                          ? `<button type="button" class="btn-red" style="margin-top:10px" data-sess-action="close" data-sess-id="${esc(occ.id)}">Close Table</button>`
-                          : ''
-                      }
-                    </div>
-                  `;
-                }).join('')}
+                    `;
+                  })
+                  .join('')}
               </div>
             </div>
 
@@ -1366,39 +1647,58 @@
                 ui.store.orders.length === 0
                   ? `<p class="muted-copy" style="padding:18px 0">No table orders yet.</p>`
                   : ui.store.orders
-                      .map(
-                        (o) => `
+                      .map((o) => {
+                        const minsVal = ui.prepMinutesDraft[o.id] || o.estimatedMinutes || 15;
+                        return `
                           <div style="padding:14px 0;border-bottom:1px solid var(--border)">
-                            <div style="display:flex;justify-content:space-between;align-items:center;gap:10px">
+                            <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap">
                               <span class="font-mono meta-label"><strong style="color:var(--ink)">Table #${padTable(o.tableNumber)}</strong> · ${esc(o.customerName)}</span>
-                              ${
-                                o.status === 'placed'
-                                  ? `<button type="button" class="btn-amber" data-order-id="${esc(o.id)}" data-next-status="preparing">Start Preparing</button>`
-                                  : o.status === 'preparing'
-                                    ? `<button type="button" class="btn-green" data-order-id="${esc(o.id)}" data-next-status="served">Mark Served</button>`
-                                    : `<span style="font-size:12px;font-weight:600;color:var(--green)">Served</span>`
-                              }
+                              <div style="display:flex;align-items:center;gap:8px">
+                                ${
+                                  o.status === 'placed'
+                                    ? `
+                                      <label style="display:inline-flex;align-items:center;gap:5px;font-size:12px;color:var(--muted)">
+                                        <span>Min:</span>
+                                        <input type="number" min="1" max="180" value="${minsVal}" class="prep-min-input" data-prep-min-for="${esc(o.id)}" />
+                                      </label>
+                                      <button type="button" class="btn-amber" data-order-id="${esc(o.id)}" data-next-status="preparing">Start Preparing</button>
+                                    `
+                                    : o.status === 'preparing'
+                                      ? `
+                                        <span class="font-mono" style="font-size:12px;font-weight:600;color:var(--amber)">${o.estimatedMinutes || 15} min</span>
+                                        <button type="button" class="btn-green" data-order-id="${esc(o.id)}" data-next-status="served">Mark Served</button>
+                                      `
+                                      : `<span style="font-size:12px;font-weight:600;color:var(--green)">Served</span>`
+                                }
+                              </div>
                             </div>
                             <ul style="margin:8px 0 0;padding:0;list-style:none;font-size:13px">
                               ${o.items
                                 .map(
                                   (it) =>
                                     `<li style="display:flex;justify-content:space-between;margin-top:4px">
-                                       <span>${it.quantity}× ${esc(it.name)} ${it.redeemedWithPoints ? '<strong style="color:var(--amber)">(Free)</strong>' : ''}</span>
+                                       <span>${it.quantity}× ${esc(it.name)} ${it.redeemedWithPoints ? '<strong style="color:var(--amber)">(Points)</strong>' : ''}</span>
                                        <span class="font-mono meta-label">${it.redeemedWithPoints ? `-${it.pointsSpent} pts` : `${(it.unitPrice * it.quantity).toFixed(2)} TND`}</span>
                                      </li>`
                                 )
                                 .join('')}
                             </ul>
                           </div>
-                        `
-                      )
+                        `;
+                      })
                       .join('')
               }
             </div>
           </div>
         </section>
       `;
+
+      document.querySelectorAll('[data-prep-min-for]').forEach((inp) => {
+        inp.addEventListener('input', () => {
+          const oid = inp.getAttribute('data-prep-min-for');
+          ui.prepMinutesDraft[oid] = Math.max(1, Math.min(180, Number(inp.value) || 15));
+        });
+      });
 
       document.querySelectorAll('[data-sess-action]').forEach((btn) => {
         btn.addEventListener('click', () => {
@@ -1444,10 +1744,23 @@
 
       document.querySelectorAll('[data-order-id]').forEach((btn) => {
         btn.addEventListener('click', () => {
-          const order = ui.store.orders.find((o) => o.id === btn.getAttribute('data-order-id'));
+          const oid = btn.getAttribute('data-order-id');
+          const nextStatus = btn.getAttribute('data-next-status');
+          const order = ui.store.orders.find((o) => o.id === oid);
           if (!order) return;
-          order.status = btn.getAttribute('data-next-status');
-          saveStore(ui.store);
+          order.status = nextStatus;
+          if (nextStatus === 'preparing') {
+            const mins = ui.prepMinutesDraft[oid] || 15;
+            order.estimatedMinutes = mins;
+            order.preparingStartedAt = new Date().toISOString();
+          }
+          saveStore(ui.store, {
+            type: 'order:updated',
+            sessionId: order.sessionId,
+            tableNumber: order.tableNumber,
+            status: order.status,
+            estimatedMinutes: order.estimatedMinutes,
+          });
           render();
         });
       });
@@ -1471,7 +1784,7 @@
 
             ${
               ui.retentionFeedback
-                ? `<p style="margin:14px 0 0;padding:10px 14px;border-radius:10px;background:var(--bg);border:1px solid var(--border);font-size:12px;font-weight:600;color:var(--forest)">${esc(ui.retentionFeedback)}</p>`
+                ? `<p style="margin:14px 0 0;padding:12px 14px;border-radius:10px;background:var(--forest);color:#ffffff;font-size:12px;font-weight:600">${esc(ui.retentionFeedback)}</p>`
                 : ''
             }
 
@@ -1517,24 +1830,28 @@
       });
 
       document.getElementById('run-auto-check-btn').onclick = () => {
-        let count = 0;
+        const sentItems = [];
         ui.store.customers.forEach((c) => {
           const d = daysAway(c.lastVisitAt);
           if (d >= 4) {
-            ui.store.notifications.unshift({
+            const notif = {
               id: makeId('notif'),
               customerId: c.id,
               customerName: c.name,
               title: `We haven't seen you in ${d} days`,
               message: `${ui.customRetentionMsg} You have ${c.points} pts waiting.`,
               sentAt: new Date().toISOString(),
-            });
-            c.lastNotifiedAt = new Date().toISOString();
-            count += 1;
+            };
+            ui.store.notifications.unshift(notif);
+            c.lastNotifiedAt = notif.sentAt;
+            sentItems.push(notif);
           }
         });
-        ui.retentionFeedback = `Sent "${ui.customRetentionMsg}" to ${count} inactive guests.`;
-        saveStore(ui.store);
+        ui.retentionFeedback = `Sent "${ui.customRetentionMsg}" to ${sentItems.length} inactive guests.`;
+        saveStore(ui.store, { type: 'notification:batch', items: sentItems });
+        if (sentItems.length > 0) {
+          firePhoneNotification(sentItems[0].title, sentItems[0].message);
+        }
         render();
       };
 
@@ -1552,16 +1869,19 @@
         btn.addEventListener('click', () => {
           const c = ui.store.customers.find((x) => x.id === btn.getAttribute('data-send-alert'));
           if (!c) return;
-          ui.store.notifications.unshift({
+          const notif = {
             id: makeId('notif'),
             customerId: c.id,
             customerName: c.name,
             title: 'Order Now misses you',
             message: `${ui.customRetentionMsg} (${c.points} pts ready)`,
             sentAt: new Date().toISOString(),
-          });
+          };
+          ui.store.notifications.unshift(notif);
+          c.lastNotifiedAt = notif.sentAt;
           ui.retentionFeedback = `Sent "${ui.customRetentionMsg}" to ${c.name}.`;
-          saveStore(ui.store);
+          saveStore(ui.store, { type: 'notification:sent', ...notif });
+          firePhoneNotification(notif.title, notif.message);
           render();
         });
       });
@@ -1573,9 +1893,9 @@
         root.innerHTML = `
           <section class="container-narrow">
             <div class="card">
-              <p class="meta-label">Admin Menu &amp; Wallet Manager</p>
+              <p class="meta-label">Admin Menu, Rewards &amp; Tables Manager</p>
               <h1 class="page-title" style="font-size:26px">Edit the Menu</h1>
-              <p class="muted-copy">Enter menu manager credentials to modify dishes, drinks, prices, photos, and Wallet Pass rewards.</p>
+              <p class="muted-copy">Enter menu manager credentials to modify dishes, drinks, prices, photos, Wallet Pass rewards, and number of tables.</p>
               <form id="menu-unlock-form" class="form-stack">
                 <div>
                   <label class="field-label" for="menu-auth-user">Menu Editor Name</label>
@@ -1611,12 +1931,29 @@
         <section class="container">
           <div class="section-header">
             <div>
-              <p class="meta-label">Live Sync · Updates Table Menu &amp; Wallet Pass</p>
+              <p class="meta-label">Live Sync · Updates Table Menu, Wallet Pass &amp; Tables</p>
               <h1 class="page-title">Edit the Menu</h1>
             </div>
             <button type="button" id="toggle-new-item-btn" class="btn-forest-sm" style="height:40px;padding:0 16px">
               ${ui.showNewMenuForm ? 'Close New Item' : '+ Add Menu Item'}
             </button>
+          </div>
+
+          <!-- Number of Tables Configurator -->
+          <div class="card" style="margin-top:20px;display:flex;flex-wrap:wrap;justify-content:space-between;align-items:flex-end;gap:16px">
+            <div>
+              <h2 class="font-display" style="margin:0;font-size:19px">Restaurant Tables Configuration</h2>
+              <p class="muted-copy" style="margin-top:4px;font-size:13px">
+                Choose how many tables are in the restaurant (updates Guest Check-In and Floor Tables).
+              </p>
+            </div>
+            <form id="table-count-form" style="display:flex;align-items:flex-end;gap:10px">
+              <div>
+                <label class="field-label" for="table-count-input">Number of Tables (1–50)</label>
+                <input id="table-count-input" type="number" min="1" max="50" value="${tables.length}" required class="input font-mono" style="width:110px;height:40px" />
+              </div>
+              <button type="submit" class="btn-forest-sm" style="height:40px;padding:0 16px">Save Tables</button>
+            </form>
           </div>
 
           ${
@@ -1675,7 +2012,7 @@
                   <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px">
                     <label class="checkbox-row">
                       <input id="new-item-wallet" type="checkbox" checked />
-                      <span>Show in Wallet Pass free rewards</span>
+                      <span>Show in Wallet Pass &amp; Buy with Points</span>
                     </label>
                     <button type="submit" class="btn-forest" style="width:auto">Save New Item</button>
                   </div>
@@ -1749,6 +2086,28 @@
           </div>
         </section>
       `;
+
+      document.getElementById('table-count-form').addEventListener('submit', (e) => {
+        e.preventDefault();
+        const nextCount = Math.max(1, Math.min(50, Math.round(Number(document.getElementById('table-count-input').value) || 10)));
+        const existingMap = new Map();
+        getTables().forEach((t) => existingMap.set(t.number, t));
+        const nextTables = [];
+        for (let i = 1; i <= nextCount; i += 1) {
+          nextTables.push(
+            existingMap.get(i) || {
+              number: i,
+              label: `Table ${padTable(i)}`,
+              seats: 4,
+              zone: 'Main Hall',
+            }
+          );
+        }
+        ui.store.tables = nextTables;
+        ui.menuEditorNotice = `Updated restaurant floor to ${nextCount} tables.`;
+        saveStore(ui.store, { type: 'tables:updated' });
+        render();
+      });
 
       document.getElementById('toggle-new-item-btn').onclick = () => {
         ui.showNewMenuForm = !ui.showNewMenuForm;
@@ -1850,51 +2209,42 @@
       return;
     }
 
-    // Table QRs Tab
+    // Single Universal QR Tab
     root.innerHTML = `
-      <section class="container">
-        <div class="section-header">
-          <div>
-            <p class="meta-label">Printable Table Stickers</p>
-            <h1 class="page-title">Table QR Codes (01–10)</h1>
+      <section class="container-narrow">
+        <div class="card" style="text-align:center">
+          <p class="meta-label">Single Shared QR · Tables 01–${padTable(tables.length)}</p>
+          <h1 class="page-title" style="font-size:28px">Universal Table QR Code</h1>
+          <p class="muted-copy">
+            Place this same QR code on every table. Guests open Order Now and enter their table number, name, and phone.
+          </p>
+          <div style="margin:24px auto;display:inline-flex;padding:14px;border:1px solid var(--border);border-radius:16px;background:#ffffff">
+            <div id="universal-qr-box"></div>
           </div>
-        </div>
-        <div class="qr-desk-grid">
-          ${TABLES.map(
-            (t) => `
-              <div class="qr-card">
-                <p class="font-mono" style="margin:0;font-weight:600">${t.label}</p>
-                <p class="meta-label" style="margin-top:4px">${t.zone} · ${t.seats} seats</p>
-                <div id="table-qr-box-${t.number}" style="margin:14px 0;padding:8px;border:1px solid var(--border);border-radius:10px;background:#fff"></div>
-                <button type="button" class="btn-forest-sm" style="width:100%" data-test-scan="${t.number}">Test Scan</button>
-              </div>
-            `
-          ).join('')}
+          <div>
+            <button type="button" id="open-guest-checkin-btn" class="btn-forest" style="width:auto">
+              Open Guest Check-In Page
+            </button>
+          </div>
         </div>
       </section>
     `;
 
-    TABLES.forEach((t) => {
-      renderQrInto(
-        document.getElementById(`table-qr-box-${t.number}`),
-        `${window.location.origin}${window.location.pathname}?table=${t.number}`,
-        116
-      );
-    });
+    renderQrInto(
+      document.getElementById('universal-qr-box'),
+      `${window.location.origin}${window.location.pathname}`,
+      180
+    );
 
-    document.querySelectorAll('[data-test-scan]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const num = Number(btn.getAttribute('data-test-scan'));
-        ui.isStaffMode = false;
-        ui.menuEditorUnlocked = false;
-        localStorage.removeItem(STAFF_KEY);
-        ui.scannedTableNumber = num;
-        ui.activeSessionId = null;
-        localStorage.removeItem(SESSION_KEY);
-        ui.customerTab = 'guest';
-        render();
-      });
-    });
+    document.getElementById('open-guest-checkin-btn').onclick = () => {
+      ui.isStaffMode = false;
+      ui.menuEditorUnlocked = false;
+      localStorage.removeItem(STAFF_KEY);
+      ui.activeSessionId = null;
+      localStorage.removeItem(SESSION_KEY);
+      ui.customerTab = 'guest';
+      render();
+    };
   }
 
   function resetSession() {
@@ -1907,26 +2257,12 @@
     render();
   }
 
-  function openQrModal() {
-    const modal = document.getElementById('qr-modal');
-    const grid = document.getElementById('qr-modal-grid');
-    grid.innerHTML = TABLES.map(
-      (t) => `<button type="button" class="qr-pick-btn" data-pick-table="${t.number}">#${padTable(t.number)}</button>`
-    ).join('');
-    grid.querySelectorAll('[data-pick-table]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        ui.scannedTableNumber = Number(btn.getAttribute('data-pick-table'));
-        ui.activeSessionId = null;
-        localStorage.removeItem(SESSION_KEY);
-        ui.customerTab = 'guest';
-        modal.classList.add('hidden');
-        render();
-      });
-    });
-    modal.classList.remove('hidden');
-  }
-
   function render() {
+    if (ui.countdownIntervalId) {
+      window.clearInterval(ui.countdownIntervalId);
+      ui.countdownIntervalId = null;
+    }
+
     renderHeader();
     renderBanner();
     const root = document.getElementById('app-root');
@@ -1959,6 +2295,12 @@
       return;
     }
 
+    const waitingOrder = getActiveWaitingOrder(sess);
+    if (waitingOrder) {
+      renderOrderWaitingView(root, sess, waitingOrder);
+      return;
+    }
+
     if (ui.customerTab === 'order') {
       renderMyOrderView(root, sess, cust);
       return;
@@ -1977,13 +2319,10 @@
     render();
   });
 
-  document.getElementById('qr-modal-close').addEventListener('click', () => {
-    document.getElementById('qr-modal').classList.add('hidden');
-  });
-
   render();
 
   window.setTimeout(() => {
     const splash = document.getElementById('splash-screen');
     if (splash) splash.classList.add('fade-out');
   }, 1700);
+})();
