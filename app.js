@@ -206,7 +206,8 @@
 
   function firePhoneNotification(title, body) {
     if (typeof window === 'undefined' || !('Notification' in window) || Notification.permission !== 'granted') return;
-    const opts = { body, icon: './images/icon-192.png', badge: './images/icon-192.png' };
+    const logo = (loadInfo() || {}).logo;
+    const opts = { body, icon: logo || './images/icon-192.png', badge: './images/icon-192.png' };
     const fallback = () => {
       try { new Notification(title, opts); } catch { /* ignore restricted iframe error */ }
     };
@@ -242,11 +243,32 @@
     return `${window.location.origin}${window.location.pathname}${query || ''}`;
   }
 
-  function applyBranding(name) {
+  function swapLogo(container, svgSel, cls, logo) {
+    if (!container) return;
+    const svg = container.querySelector(svgSel);
+    let img = container.querySelector(`img.${cls}`);
+    if (logo) {
+      if (!img) {
+        img = document.createElement('img');
+        img.className = cls;
+        img.alt = '';
+        container.insertBefore(img, svg || container.firstChild);
+      }
+      if (img.getAttribute('src') !== logo) img.src = logo;
+      if (svg) svg.style.display = 'none';
+    } else {
+      if (img) img.remove();
+      if (svg) svg.style.display = '';
+    }
+  }
+
+  function applyBranding(name, logo) {
     const brand = document.querySelector('#brand-home-link span');
     if (brand) brand.textContent = name;
     const st = document.querySelector('.splash-title');
     if (st) st.textContent = name;
+    swapLogo(document.getElementById('brand-home-link'), '.brand-cloche', 'brand-logo', logo);
+    swapLogo(document.querySelector('.splash-emblem-row'), '.splash-cloche', 'splash-logo', logo);
     document.title = `${name} — Order Now`;
   }
 
@@ -330,13 +352,38 @@
     return url;
   }
 
+  function fileToLogo(file, cb) {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const img = new Image();
+      img.onload = () => {
+        const size = 192;
+        const c = document.createElement('canvas');
+        c.width = size;
+        c.height = size;
+        const g = c.getContext('2d');
+        g.fillStyle = '#ffffff';
+        g.fillRect(0, 0, size, size);
+        const side = Math.min(img.width, img.height);
+        g.drawImage(img, (img.width - side) / 2, (img.height - side) / 2, side, side, 0, 0, size, size);
+        let url = c.toDataURL('image/png');
+        if (url.length > 120000) url = c.toDataURL('image/jpeg', 0.82);
+        cb(url);
+      };
+      img.onerror = () => cb(null);
+      img.src = reader.result;
+    };
+    reader.onerror = () => cb(null);
+    reader.readAsDataURL(file);
+  }
+
   function startPlatform() {
     hideHeaderControls();
     const root = document.getElementById('app-root');
     const btn = document.getElementById('header-primary-btn');
     document.title = 'Order Now — Platform';
 
-    const newDraft = () => ({ name: '', slug: '', staffCode: randDigits(4), menuPass: randDigits(8) });
+    const newDraft = () => ({ name: '', slug: '', staffCode: randDigits(4), menuPass: randDigits(8), logo: '' });
 
     function loadPlatformStore() {
       try {
@@ -351,6 +398,7 @@
       error: null,
       notice: null,
       slugEdited: false,
+      pendingLogos: {},
       draft: newDraft(),
       store: loadPlatformStore(),
     };
@@ -442,6 +490,16 @@
                 <input id="rest-menupass" type="text" required class="input font-mono" value="${esc(d.menuPass)}" />
               </div>
             </div>
+            <div>
+              <label class="field-label">Logo (shown in phone notifications &amp; header)</label>
+              <div class="logo-row">
+                ${d.logo ? `<img class="rest-logo-prev" src="${esc(d.logo)}" alt="" />` : ''}
+                <label class="upload-label">
+                  Upload logo
+                  <input id="rest-logo" type="file" accept="image/*" class="hidden" />
+                </label>
+              </div>
+            </div>
             <p id="rest-url-preview" class="meta-label font-mono" style="word-break:break-all">${esc(appUrl('?r=' + (d.slug || 'your-restaurant')))}</p>
             ${pui.error ? `<div class="form-error">${esc(pui.error)}</div>` : ''}
             <button type="submit" class="btn-forest" style="width:auto;align-self:flex-start">Create restaurant &amp; QR</button>
@@ -479,6 +537,17 @@
                   <div style="margin-top:10px">
                     <label class="field-label">Menu editor password</label>
                     <input type="text" class="input font-mono" style="height:38px" data-rf="menuPass" value="${esc(r.menuPass)}" />
+                  </div>
+                  <div style="margin-top:10px">
+                    <label class="field-label">Logo (phone notifications &amp; header)</label>
+                    <div class="logo-row">
+                      <img class="rest-logo-prev" alt="" ${r.logo ? `src="${esc(r.logo)}"` : 'style="display:none"'} />
+                      <label class="upload-label">
+                        Upload logo
+                        <input type="file" accept="image/*" class="hidden" data-rest-logo="${esc(r.id)}" />
+                      </label>
+                      <button type="button" class="btn-outline" style="height:38px;font-size:12px" data-rest-logo-rm="${esc(r.id)}">Remove</button>
+                    </div>
                   </div>
                   <div style="margin-top:14px;padding-top:12px;border-top:1px solid var(--border);display:flex;justify-content:flex-end;gap:8px">
                     <button type="button" class="btn-outline" style="height:36px;color:var(--red)" data-rest-del="${esc(r.id)}">Delete</button>
@@ -518,6 +587,16 @@
       });
       staffInput.addEventListener('input', () => { pui.draft.staffCode = staffInput.value; });
       passInput.addEventListener('input', () => { pui.draft.menuPass = passInput.value; });
+      document.getElementById('rest-logo').addEventListener('change', (e) => {
+        const f = e.target.files && e.target.files[0];
+        if (!f) return;
+        fileToLogo(f, (url) => {
+          if (url) {
+            pui.draft.logo = url;
+            renderDash();
+          }
+        });
+      });
 
       document.getElementById('create-rest-form').addEventListener('submit', (e) => {
         e.preventDefault();
@@ -535,13 +614,15 @@
           renderDash();
           return;
         }
-        pui.store.restaurants.unshift({
+        const rec = {
           id: slug,
           name,
           staffCode,
           menuPass,
           createdAt: new Date().toISOString(),
-        });
+        };
+        if (pui.draft.logo) rec.logo = pui.draft.logo;
+        pui.store.restaurants.unshift(rec);
         pui.error = null;
         pui.notice = `Created "${name}". Download its QR code below and give it to the restaurant.`;
         pui.draft = newDraft();
@@ -613,10 +694,42 @@
           r.name = name;
           r.staffCode = staffCode;
           r.menuPass = menuPass;
+          if (Object.prototype.hasOwnProperty.call(pui.pendingLogos, id)) {
+            if (pui.pendingLogos[id]) r.logo = pui.pendingLogos[id];
+            else delete r.logo;
+            delete pui.pendingLogos[id];
+          }
           pui.error = null;
           pui.notice = `Saved "${name}".`;
           savePlatform();
           renderDash();
+        });
+      });
+
+      document.querySelectorAll('[data-rest-logo]').forEach((inp) => {
+        inp.addEventListener('change', (e) => {
+          const id = inp.getAttribute('data-rest-logo');
+          const f = e.target.files && e.target.files[0];
+          if (!f) return;
+          fileToLogo(f, (url) => {
+            if (!url) return;
+            pui.pendingLogos[id] = url;
+            const prev = document.querySelector(`[data-rest-card="${id}"] .rest-logo-prev`);
+            if (prev) {
+              prev.src = url;
+              prev.style.display = '';
+            }
+            pui.notice = 'Logo ready. Press Save to apply it.';
+          });
+        });
+      });
+
+      document.querySelectorAll('[data-rest-logo-rm]').forEach((b) => {
+        b.addEventListener('click', () => {
+          const id = b.getAttribute('data-rest-logo-rm');
+          pui.pendingLogos[id] = '';
+          const prev = document.querySelector(`[data-rest-card="${id}"] .rest-logo-prev`);
+          if (prev) prev.style.display = 'none';
         });
       });
 
@@ -2701,7 +2814,7 @@
       ui.countdownIntervalId = null;
     }
 
-    applyBranding(ui.info.name);
+    applyBranding(ui.info.name, ui.info.logo);
     renderHeader();
     renderBanner();
     const root = document.getElementById('app-root');
