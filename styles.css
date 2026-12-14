@@ -1493,3 +1493,26 @@ textarea {
     justify-content: flex-end;
   }
 }
+
+
+/* Banner: dark text on the white banner (was white on white = looked empty) */
+.live-banner .meta-label {
+  color: var(--ink) !important;
+  font-size: 13px;
+}
+
+.live-banner .muted-copy {
+  color: var(--muted) !important;
+}
+
+.live-banner .icon-btn {
+  background: var(--bg) !important;
+  border-color: var(--border) !important;
+  color: var(--ink) !important;
+}
+
+.live-banner .btn-outline {
+  border-color: var(--forest) !important;
+  color: var(--forest) !important;
+  background: #ffffff !important;
+}
