@@ -970,6 +970,7 @@
         )
         .join('');
       primaryBtn.textContent = 'Exit Staff Desk';
+      primaryBtn.style.display = '';
     } else {
       const items = [{ id: 'guest', label: menuLabel }];
       if (isVerified && !waitingOrder) items.push({ id: 'order', label: orderLabel });
@@ -988,6 +989,7 @@
         )
         .join('');
       primaryBtn.textContent = isVerified ? `Table ${padTable(sess.tableNumber)} Active` : 'Choose Table';
+      primaryBtn.style.display = isVerified ? '' : 'none';
     }
 
     document.querySelectorAll('[data-customer-tab]').forEach((btn) => {
