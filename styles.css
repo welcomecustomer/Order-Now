@@ -72,7 +72,7 @@ body {
   position: absolute;
   width: 200px;
   height: 200px;
-  color: rgba(19, 43, 29, 0.14);
+  color: color-mix(in srgb, var(--forest) 14%, transparent);
   pointer-events: none;
 }
 
@@ -103,13 +103,13 @@ body {
 .splash-line {
   width: 56px;
   height: 1px;
-  background: rgba(19, 43, 29, 0.35);
+  background: color-mix(in srgb, var(--forest) 35%, transparent);
 }
 
 .splash-line-sm {
   width: 48px;
   height: 1px;
-  background: rgba(19, 43, 29, 0.25);
+  background: color-mix(in srgb, var(--forest) 25%, transparent);
 }
 
 .splash-cloche {
@@ -140,7 +140,7 @@ body {
   width: 48px;
   height: 48px;
   border-radius: 999px;
-  border: 4px solid rgba(19, 43, 29, 0.16);
+  border: 4px solid color-mix(in srgb, var(--forest) 16%, transparent);
   border-top-color: var(--forest);
   animation: spin 0.9s linear infinite;
 }
@@ -178,7 +178,7 @@ body {
   position: sticky;
   top: 0;
   z-index: 40;
-  background: rgba(250, 249, 246, 0.95);
+  background: color-mix(in srgb, var(--bg) 95%, transparent);
   backdrop-filter: blur(10px);
   border-bottom: 1px solid var(--border);
 }
@@ -569,7 +569,7 @@ button:disabled {
 .wait-box {
   margin-top: 20px;
   background: var(--bg);
-  border: 1px solid rgba(19, 43, 29, 0.16);
+  border: 1px solid color-mix(in srgb, var(--forest) 16%, transparent);
   border-radius: 12px;
   padding: 24px 20px;
   display: flex;
@@ -591,7 +591,7 @@ button:disabled {
   position: absolute;
   inset: 0;
   border-radius: 999px;
-  border: 4px solid rgba(19, 43, 29, 0.16);
+  border: 4px solid color-mix(in srgb, var(--forest) 16%, transparent);
   border-top-color: var(--forest);
   animation: spin 1s linear infinite;
 }
@@ -658,7 +658,7 @@ button:disabled {
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  border: 1px solid rgba(19, 43, 29, 0.25);
+  border: 1px solid color-mix(in srgb, var(--forest) 25%, transparent);
   background: var(--surface);
   border-radius: 12px;
   padding: 12px 16px;
@@ -1053,7 +1053,7 @@ button:disabled {
   justify-content: space-between;
   gap: 14px;
   border: 1px solid var(--border);
-  background: rgba(255, 255, 255, 0.96);
+  background: var(--surface);
   backdrop-filter: blur(12px);
   color: var(--ink);
   border-radius: 18px;
@@ -1514,5 +1514,34 @@ textarea {
 .live-banner .btn-outline {
   border-color: var(--forest) !important;
   color: var(--forest) !important;
-  background: #ffffff !important;
+  background: var(--surface) !important;
 }
+/* Restaurant colors: readable text on the main color */
+.btn-forest,
+.btn-forest-sm,
+.mobile-tab.active,
+.filter-btn.active,
+.lock-badge,
+.wallet-pass-card {
+  color: var(--on-primary, #ffffff);
+}
+
+.stamp-slot.filled {
+  background: var(--on-primary, #ffffff);
+}
+
+/* Home: scan + restaurant list */
+.scan-box { margin-top: 14px; display: flex; flex-direction: column; gap: 10px; }
+.scan-box video { width: 100%; aspect-ratio: 1; object-fit: cover; border-radius: 14px; background: #000000; }
+.rest-pick-list { margin-top: 12px; display: flex; flex-direction: column; gap: 8px; }
+.rest-pick {
+  display: flex; align-items: center; gap: 12px; width: 100%; padding: 10px;
+  border: 1px solid var(--border); border-radius: 12px; background: var(--bg);
+  color: var(--ink); font: inherit; text-align: left; cursor: pointer;
+}
+.rest-pick img,
+.rest-pick-letter { width: 44px; height: 44px; border-radius: 10px; object-fit: cover; flex-shrink: 0; }
+.rest-pick-letter { display: flex; align-items: center; justify-content: center; background: var(--forest); color: var(--on-primary, #ffffff); font-weight: 600; }
+.rest-pick-name { flex: 1; min-width: 0; font-weight: 600; }
+.color-row { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 14px; }
+.color-input { display: block; margin-top: 6px; width: 90px; height: 40px; padding: 3px; border: 1px solid var(--border); border-radius: 9px; background: var(--surface); cursor: pointer; }

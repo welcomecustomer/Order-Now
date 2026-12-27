@@ -204,10 +204,11 @@
     }
   }
 
-  function firePhoneNotification(title, body) {
+  function firePhoneNotification(title, body, tag) {
     if (typeof window === 'undefined' || !('Notification' in window) || Notification.permission !== 'granted') return;
     const logo = (loadInfo() || {}).logo;
     const opts = { body, icon: logo || './images/icon-192.png', badge: './images/icon-192.png' };
+    if (tag) opts.tag = tag;
     const fallback = () => {
       try { new Notification(title, opts); } catch { /* ignore restricted iframe error */ }
     };
@@ -233,6 +234,52 @@
       return 'error';
     }
     return 'unavailable';
+  }
+
+  // ---------- Restaurant colors ----------
+  const DEFAULT_PRIMARY = '#132b1d';
+  const DEFAULT_BG = '#faf9f6';
+  const isHex = (c) => /^#[0-9a-f]{6}$/i.test(c || '');
+  const rgb = (h) => [1, 3, 5].map((i) => parseInt(h.slice(i, i + 2), 16));
+  const mix = (a, b, t) => '#' + rgb(a).map((v, i) => Math.round(v + (rgb(b)[i] - v) * t).toString(16).padStart(2, '0')).join('');
+  function luminance(h) {
+    const [r, g, b] = rgb(h).map((v) => {
+      const x = v / 255;
+      return x <= 0.03928 ? x / 12.92 : Math.pow((x + 0.055) / 1.055, 2.4);
+    });
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  }
+  const textOn = (h) => (luminance(h) > 0.179 ? '#111111' : '#ffffff');
+  function contrast(a, b) {
+    const x = luminance(a);
+    const y = luminance(b);
+    return (Math.max(x, y) + 0.05) / (Math.min(x, y) + 0.05);
+  }
+
+  function applyTheme(info) {
+    const primary = info && isHex(info.primaryColor) ? info.primaryColor : DEFAULT_PRIMARY;
+    const bg = info && isHex(info.bgColor) ? info.bgColor : DEFAULT_BG;
+    const root = document.documentElement.style;
+    const vars = {};
+    if (primary.toLowerCase() !== DEFAULT_PRIMARY) {
+      vars['--forest'] = primary;
+      vars['--forest-hover'] = mix(primary, textOn(primary), 0.14);
+      vars['--on-primary'] = textOn(primary);
+    }
+    if (bg.toLowerCase() !== DEFAULT_BG) {
+      const ink = textOn(bg);
+      vars['--bg'] = bg;
+      vars['--surface'] = mix(bg, '#ffffff', ink === '#111111' ? 0.6 : 0.08);
+      vars['--ink'] = ink;
+      vars['--muted'] = mix(ink, bg, 0.25);
+      vars['--border'] = mix(bg, ink, 0.12);
+    }
+    ['--forest', '--forest-hover', '--on-primary', '--bg', '--surface', '--ink', '--muted', '--border'].forEach((k) => {
+      if (vars[k]) root.setProperty(k, vars[k]);
+      else root.removeProperty(k);
+    });
+    const meta = document.querySelector('meta[name="theme-color"]');
+    if (meta) meta.setAttribute('content', primary);
   }
 
   function loadInfo() {
@@ -263,6 +310,7 @@
   }
 
   function applyBranding(name, logo) {
+    applyTheme(loadInfo());
     const brand = document.querySelector('#brand-home-link span');
     if (brand) brand.textContent = name;
     const st = document.querySelector('.splash-title');
@@ -283,16 +331,129 @@
 
   function renderLanding() {
     hideHeaderControls();
-    document.getElementById('app-root').innerHTML = `
+    const root = document.getElementById('app-root');
+    let lastRid = '';
+    try { lastRid = localStorage.getItem('order_now_last_rid') || ''; } catch { /* ignore */ }
+    let stream = null;
+    let frame = 0;
+    let list = null;
+    let query = '';
+
+    root.innerHTML = `
       <section class="container-narrow">
-        <div class="card" style="text-align:center;padding:36px">
+        <div class="card" style="text-align:center">
           <p class="meta-label">Order Now · QR Dining &amp; Loyalty Wallet</p>
-          <h1 class="page-title">Scan the QR code on your table</h1>
-          <p class="muted-copy">Open your restaurant's QR code with your phone camera to start ordering and earning points.</p>
-          <p style="margin:24px 0 0"><a class="link-btn" href="?platform=1">Restaurant owner? Platform access</a></p>
+          <h1 class="page-title">Scan the QR code</h1>
+          <p class="muted-copy">Scan the code on your table, or pick your restaurant below.</p>
+          <button type="button" id="scan-btn" class="btn-forest" style="margin-top:18px">Scan QR Code</button>
+          <div id="scan-box" class="scan-box hidden">
+            <video id="scan-video" playsinline muted></video>
+            <button type="button" id="scan-stop" class="btn-outline">Cancel</button>
+          </div>
+          <p id="scan-msg" class="muted-copy"></p>
         </div>
+        <div class="card" style="margin-top:16px">
+          <h2 class="font-display" style="margin:0 0 12px;font-size:20px">Choose a restaurant</h2>
+          <input id="rest-search" class="input" placeholder="Search..." />
+          <div id="rest-pick-list" class="rest-pick-list"><p class="muted-copy">Loading restaurants...</p></div>
+        </div>
+        <p style="margin:20px 0 0;text-align:center"><a class="link-btn" href="?platform=1">Restaurant owner? Platform access</a></p>
       </section>
     `;
+
+    const video = document.getElementById('scan-video');
+    const box = document.getElementById('scan-box');
+    const msg = document.getElementById('scan-msg');
+    const open = (id, table) => {
+      stopScan();
+      const t = /^\d{1,3}$/.test(table || '') ? `&table=${table}` : '';
+      window.location.assign(appUrl('?r=' + encodeURIComponent(id) + t));
+    };
+
+    function stopScan() {
+      window.cancelAnimationFrame(frame);
+      if (stream) stream.getTracks().forEach((t) => t.stop());
+      stream = null;
+      box.classList.add('hidden');
+    }
+
+    async function startScan() {
+      msg.textContent = '';
+      if (typeof window.jsQR !== 'function' || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+        msg.textContent = 'Scanner not available here. Use your phone camera or pick from the list.';
+        return;
+      }
+      try {
+        stopScan();
+        stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' } });
+        box.classList.remove('hidden');
+        video.srcObject = stream;
+        await video.play();
+      } catch {
+        stopScan();
+        msg.textContent = 'Camera blocked. Allow camera access and try again.';
+        return;
+      }
+      const canvas = document.createElement('canvas');
+      const g = canvas.getContext('2d', { willReadFrequently: true });
+      const tick = () => {
+        if (!stream) return;
+        if (video.videoWidth) {
+          canvas.width = video.videoWidth;
+          canvas.height = video.videoHeight;
+          g.drawImage(video, 0, 0);
+          const img = g.getImageData(0, 0, canvas.width, canvas.height);
+          const code = window.jsQR(img.data, img.width, img.height);
+          if (code) {
+            let params = null;
+            try { params = new URL(code.data).searchParams; } catch { /* not a link */ }
+            const id = params && slugify(params.get('r'));
+            if (id) { open(id, params.get('table')); return; }
+            msg.textContent = 'This is not an Order Now QR code.';
+          }
+        }
+        frame = window.requestAnimationFrame(tick);
+      };
+      tick();
+    }
+
+    document.getElementById('scan-btn').onclick = startScan;
+    document.getElementById('scan-stop').onclick = stopScan;
+    document.addEventListener('visibilitychange', () => { if (document.hidden) stopScan(); });
+
+    function renderList() {
+      const el = document.getElementById('rest-pick-list');
+      if (!list) return;
+      const shown = list
+        .filter((r) => String(r.name).toLowerCase().includes(query))
+        .sort((a, b) => (b.id === lastRid) - (a.id === lastRid) || String(a.name).localeCompare(String(b.name)));
+      el.innerHTML = shown.length
+        ? shown
+            .map(
+              (r) => `
+                <button type="button" class="rest-pick" data-pick="${esc(r.id)}">
+                  ${r.logo ? `<img src="${esc(r.logo)}" alt="" />` : `<span class="rest-pick-letter">${esc(String(r.name).charAt(0))}</span>`}
+                  <span class="rest-pick-name">${esc(r.name)}</span>
+                  ${r.id === lastRid ? '<span class="meta-label">Last visited</span>' : ''}
+                </button>`
+            )
+            .join('')
+        : '<p class="muted-copy">No restaurant found.</p>';
+      el.querySelectorAll('[data-pick]').forEach((b) => {
+        b.onclick = () => open(b.getAttribute('data-pick'));
+      });
+    }
+
+    document.getElementById('rest-search').addEventListener('input', (e) => {
+      query = e.target.value.trim().toLowerCase();
+      renderList();
+    });
+
+    if (window.ORDER_NOW_DIRECTORY) {
+      window.ORDER_NOW_DIRECTORY((items) => { list = items; renderList(); });
+    } else {
+      document.getElementById('rest-pick-list').innerHTML = '<p class="muted-copy">Could not load restaurants. Check your connection.</p>';
+    }
   }
 
   function renderNotFound() {
@@ -383,7 +544,7 @@
     const btn = document.getElementById('header-primary-btn');
     document.title = 'Order Now — Platform';
 
-    const newDraft = () => ({ name: '', slug: '', staffCode: randDigits(4), menuPass: randDigits(8), logo: '' });
+    const newDraft = () => ({ name: '', slug: '', staffCode: randDigits(4), menuPass: randDigits(8), logo: '', primaryColor: DEFAULT_PRIMARY, bgColor: DEFAULT_BG });
 
     function loadPlatformStore() {
       try {
@@ -500,6 +661,14 @@
                 </label>
               </div>
             </div>
+            <div class="color-row">
+              <label class="field-label">Main color (instead of green)
+                <input id="rest-primary" type="color" class="color-input" value="${esc(d.primaryColor)}" />
+              </label>
+              <label class="field-label">Background (instead of white)
+                <input id="rest-bg" type="color" class="color-input" value="${esc(d.bgColor)}" />
+              </label>
+            </div>
             <p id="rest-url-preview" class="meta-label font-mono" style="word-break:break-all">${esc(appUrl('?r=' + (d.slug || 'your-restaurant')))}</p>
             ${pui.error ? `<div class="form-error">${esc(pui.error)}</div>` : ''}
             <button type="submit" class="btn-forest" style="width:auto;align-self:flex-start">Create restaurant &amp; QR</button>
@@ -548,6 +717,15 @@
                       </label>
                       <button type="button" class="btn-outline" style="height:38px;font-size:12px" data-rest-logo-rm="${esc(r.id)}">Remove</button>
                     </div>
+                  </div>
+                  <div class="color-row" style="margin-top:10px">
+                    <label class="field-label">Main color
+                      <input type="color" class="color-input" data-rf="primaryColor" value="${esc(r.primaryColor || DEFAULT_PRIMARY)}" />
+                    </label>
+                    <label class="field-label">Background
+                      <input type="color" class="color-input" data-rf="bgColor" value="${esc(r.bgColor || DEFAULT_BG)}" />
+                    </label>
+                    <button type="button" class="btn-outline" data-rest-colors-reset>Default colors</button>
                   </div>
                   <div style="margin-top:14px;padding-top:12px;border-top:1px solid var(--border);display:flex;justify-content:flex-end;gap:8px">
                     <button type="button" class="btn-outline" style="height:36px;color:var(--red)" data-rest-del="${esc(r.id)}">Delete</button>
@@ -598,6 +776,16 @@
         });
       });
 
+      document.getElementById('rest-primary').addEventListener('input', (e) => { pui.draft.primaryColor = e.target.value; });
+      document.getElementById('rest-bg').addEventListener('input', (e) => { pui.draft.bgColor = e.target.value; });
+      document.querySelectorAll('[data-rest-colors-reset]').forEach((b) => {
+        b.addEventListener('click', () => {
+          const card = b.closest('[data-rest-card]');
+          card.querySelector('[data-rf="primaryColor"]').value = DEFAULT_PRIMARY;
+          card.querySelector('[data-rf="bgColor"]').value = DEFAULT_BG;
+        });
+      });
+
       document.getElementById('create-rest-form').addEventListener('submit', (e) => {
         e.preventDefault();
         const name = pui.draft.name.trim();
@@ -619,8 +807,16 @@
           name,
           staffCode,
           menuPass,
+          appUrl: appUrl('?r=' + slug),
+          primaryColor: pui.draft.primaryColor,
+          bgColor: pui.draft.bgColor,
           createdAt: new Date().toISOString(),
         };
+        if (contrast(rec.primaryColor, rec.bgColor) < 3) {
+          pui.error = 'These two colors are too close: text would be unreadable. Pick a stronger contrast.';
+          renderDash();
+          return;
+        }
         if (pui.draft.logo) rec.logo = pui.draft.logo;
         pui.store.restaurants.unshift(rec);
         pui.error = null;
@@ -691,6 +887,15 @@
             renderDash();
             return;
           }
+          const primaryColor = card.querySelector('[data-rf="primaryColor"]').value;
+          const bgColor = card.querySelector('[data-rf="bgColor"]').value;
+          if (contrast(primaryColor, bgColor) < 3) {
+            alert('These two colors are too close: text would be unreadable.');
+            return;
+          }
+          r.appUrl = appUrl('?r=' + r.id);
+          r.primaryColor = primaryColor;
+          r.bgColor = bgColor;
           r.name = name;
           r.staffCode = staffCode;
           r.menuPass = menuPass;
@@ -838,7 +1043,7 @@
           body: ev.message,
           actionLabel: ui.isStaffMode ? null : 'Open Wallet',
         };
-        firePhoneNotification(ev.title, ev.message);
+        if (!ui.isStaffMode) firePhoneNotification(ev.title, ev.message, ev.id);
       }
     } else if (ev.type === 'notification:batch' && Array.isArray(ev.items)) {
       const match = ui.isStaffMode
@@ -850,7 +1055,7 @@
           body: match.message,
           actionLabel: ui.isStaffMode ? null : 'Open Wallet',
         };
-        firePhoneNotification(match.title, match.message);
+        if (!ui.isStaffMode) firePhoneNotification(match.title, match.message, match.id);
       }
     }
   }
@@ -1128,6 +1333,7 @@
             <span>·</span>
             <span>Earn points on every order</span>
           </div>
+          <p style="margin:14px 0 0;text-align:center"><a class="link-btn" href="?home=1">Change restaurant / Scan QR</a></p>
         </div>
       </section>
     `;
@@ -2327,7 +2533,7 @@
                 <input id="retention-msg-input" class="input" value="${esc(ui.customRetentionMsg)}" />
               </div>
               <button type="button" id="run-auto-check-btn" class="btn-forest" style="width:auto">
-                Run 4-Day Auto-Check (${dueGuests.length} due)
+                Send Now to Due Guests (${dueGuests.length})
               </button>
             </div>
 
@@ -2399,10 +2605,8 @@
         });
         ui.retentionFeedback = `Sent "${ui.customRetentionMsg}" to ${sentItems.length} inactive guests.`;
         saveStore(ui.store, { type: 'notification:batch', items: sentItems });
-        if (sentItems.length > 0) {
-          firePhoneNotification(sentItems[0].title, sentItems[0].message);
-        }
         render();
+        pushToPhones(sentItems);
       };
 
       document.querySelectorAll('[data-sim-4d]').forEach((btn) => {
@@ -2432,8 +2636,8 @@
           c.lastNotifiedAt = notif.sentAt;
           ui.retentionFeedback = `Sent "${ui.customRetentionMsg}" to ${c.name}.`;
           saveStore(ui.store, { type: 'notification:sent', ...notif });
-          firePhoneNotification(notif.title, notif.message);
           render();
+          pushToPhones([notif]);
         });
       });
       return;
@@ -2807,6 +3011,18 @@
     ui.orderFeedback = null;
     ui.customerTab = 'guest';
     localStorage.removeItem(SESSION_KEY);
+    render();
+  }
+
+  async function pushToPhones(items) {
+    if (!items.length) return;
+    try {
+      const reachable = await window.ORDER_NOW_PUSH.queue(items);
+      ui.retentionFeedback = `Queued ${items.length} message(s). ${reachable} guest(s) have phone alerts on; they receive it within about a minute.`;
+    } catch (e) {
+      console.warn('Push queue:', e);
+      ui.retentionFeedback = 'Could not queue the phone notification. Check the connection and try again.';
+    }
     render();
   }
 

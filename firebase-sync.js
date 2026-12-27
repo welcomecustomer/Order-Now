@@ -32,7 +32,6 @@ const isPlatform = qs.has('platform');
 let rid = clean(qs.get('r'));
 try {
   if (rid) rawSet.call(localStorage, 'order_now_last_rid', rid);
-  else rid = clean(localStorage.getItem('order_now_last_rid'));
 } catch { /* ignore */ }
 
 const ctx = {
@@ -106,7 +105,7 @@ function fromDb(val) {
 
 async function main() {
   const { initializeApp } = await import(APP_URL);
-  const { getDatabase, ref, onValue, update, set } = await import(DB_URL);
+  const { getDatabase, ref, onValue, update, set, get } = await import(DB_URL);
   const cfg = Object.fromEntries(Object.entries(FIREBASE_CONFIG).filter(([, v]) => v));
   const firebaseApp = initializeApp(cfg);
   const db = getDatabase(firebaseApp);
@@ -187,10 +186,30 @@ async function main() {
       justVerified = (remote.sessions || []).find((s) => s.id === activeId && s.status === 'verified' && !wasVerified.has(s.id));
     }
 
+    // الجديد من المساجات وحالة الكوموند
+    const extra = [];
+    if (!isPlatform && local) {
+      const me = localStorage.getItem(ctx.customerKey);
+      const seen = new Set((local.notifications || []).map((n) => n.id));
+      (remote.notifications || [])
+        .filter((n) => n.customerId === me && !seen.has(n.id))
+        .slice(0, 1)
+        .forEach((n) => extra.push({ ...n, type: 'notification:sent' }));
+      const mySession = localStorage.getItem(ctx.sessionKey);
+      const before = new Map((local.orders || []).map((o) => [o.id, o.status]));
+      (remote.orders || [])
+        .filter((o) => o.sessionId === mySession && before.has(o.id) && before.get(o.id) !== o.status)
+        .forEach((o) => extra.push({
+          type: 'order:updated', sessionId: o.sessionId, tableNumber: o.tableNumber,
+          status: o.status, estimatedMinutes: o.estimatedMinutes,
+        }));
+    }
+
     rawSet.call(localStorage, ctx.storeKey, JSON.stringify(remote));
     synced = remoteSnap;
 
     if (channel) {
+      extra.forEach((event) => channel.postMessage({ type: 'sync', event }));
       channel.postMessage({
         type: 'sync',
         event: justVerified ? { type: 'session:verified', sessionId: justVerified.id, tableNumber: justVerified.tableNumber } : null
@@ -258,6 +277,19 @@ async function main() {
 
   window.ORDER_NOW_PUSH = {
     configured: PUSH_READY,
+    // يحط المساج في الصف، والـ Worker (Cloudflare) يبعثو للتليفون
+    async queue(items) {
+      let reachable = 0;
+      await Promise.all(items.map(async (n) => {
+        const token = await get(ref(db, `stores/${rid}/pushTokens/${n.customerId}`));
+        if (!token.exists()) return;
+        reachable += 1;
+        await set(ref(db, `directory/pushQueue/${n.id}`), {
+          rid, customerId: n.customerId, title: n.title, body: n.message, link: n.link,
+        });
+      }));
+      return reachable;
+    },
     async enable(customerId) {
       if (!PUSH_READY || isPlatform || !customerId) return 'not-configured';
       if (!('serviceWorker' in navigator) || !('Notification' in window)) return 'unsupported';
@@ -273,8 +305,10 @@ async function main() {
       if (!foregroundBound) {
         foregroundBound = true;
         onMessage(messaging, (payload) => {
-          const n = payload.notification || {};
-          reg.showNotification(n.title || 'Order Now', { body: n.body || '', icon: './images/icon-192.png' });
+          const n = payload.data || {};
+          reg.showNotification(n.title || 'Order Now', {
+            body: n.body || '', tag: n.tag, icon: './images/icon-192.png', data: { link: n.link },
+          });
         });
       }
       return 'ready';
@@ -282,6 +316,21 @@ async function main() {
   };
 
   await import('./app.js');
+}
+
+// قائمة المطاعم لصفحة الاستقبال (سكان / اختيار)
+async function loadDirectory() {
+  const { initializeApp } = await import(APP_URL);
+  const { getDatabase, ref, onValue } = await import(DB_URL);
+  const db = getDatabase(initializeApp(FIREBASE_CONFIG));
+  window.ORDER_NOW_DIRECTORY = (cb) => {
+    onValue(ref(db, 'directory/restaurants'), (snap) => {
+      cb(Object.values(snap.val() || {}).map(({ id, name, logo }) => ({ id, name, logo })));
+    }, (err) => {
+      console.error('Firebase:', err);
+      cb([]);
+    });
+  };
 }
 
 function showFatal(e) {
@@ -296,8 +345,13 @@ function showFatal(e) {
   if (sp) sp.style.display = 'none';
 }
 
+if ('serviceWorker' in navigator) {
+  navigator.serviceWorker.register('./firebase-messaging-sw.js').catch((e) => console.warn('SW:', e));
+}
+
 try {
   if (!isPlatform && !rid) {
+    await loadDirectory().catch((e) => console.error(e));
     await import('./app.js');
   } else {
     await main();
