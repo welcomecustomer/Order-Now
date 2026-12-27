@@ -379,9 +379,24 @@
 
     async function startScan() {
       msg.textContent = '';
-      if (typeof window.jsQR !== 'function' || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-        msg.textContent = 'Scanner not available here. Use your phone camera or pick from the list.';
+      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+        msg.textContent = 'This browser blocks the camera. Open the site in Safari or Chrome (https).';
         return;
+      }
+      if (typeof window.jsQR !== 'function') {
+        msg.textContent = 'Loading scanner...';
+        await new Promise((done) => {
+          const script = document.createElement('script');
+          script.src = 'https://cdn.jsdelivr.net/npm/jsqr@1.4.0/dist/jsQR.js';
+          script.onload = done;
+          script.onerror = done;
+          document.head.appendChild(script);
+        });
+        msg.textContent = '';
+        if (typeof window.jsQR !== 'function') {
+          msg.textContent = 'Could not load the scanner. Check your connection and try again.';
+          return;
+        }
       }
       try {
         stopScan();
