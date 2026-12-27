@@ -231,7 +231,7 @@
       if (window.ORDER_NOW_PUSH) return await window.ORDER_NOW_PUSH.enable(customerId);
     } catch (e) {
       console.warn('Push:', e);
-      return 'error';
+      return `error: ${e.message}`;
     }
     return 'unavailable';
   }
@@ -1158,7 +1158,7 @@
     if (ui.isStaffMode) {
       const items = [
         { id: 'floor', label: 'Check-ins & Orders' },
-        { id: 'retention', label: '4-Day Retention' },
+        { id: 'retention', label: 'Send Alerts' },
         { id: 'qrs', label: 'Universal QR' },
         { id: 'menu', label: 'Edit the Menu' },
       ];
@@ -2210,7 +2210,7 @@
                         `
                       )
                       .join('')
-                  : '<p class="muted-copy">No return alerts yet. Reminders arrive after 4 days away.</p>'
+                  : '<p class="muted-copy">No messages yet.</p>'
               }
             </div>
           </div>
@@ -2239,7 +2239,7 @@
         ui.banner =
           status === 'ready'
             ? { title: 'Phone alerts active', body: 'You will get notifications from this restaurant even when the app is closed.' }
-            : { title: 'Alerts active while the app is open', body: 'Background phone notifications are not configured yet.' };
+            : { title: 'Phone alerts NOT active', body: (window.ORDER_NOW_PUSH && window.ORDER_NOW_PUSH.lastError) || `Status: ${status}` };
         firePhoneNotification(ui.info.name, 'Phone alerts are on.');
       } else {
         ui.banner = { title: 'Alerts blocked', body: 'Allow notifications for this site in your browser settings, then try again.' };
@@ -2313,7 +2313,6 @@
     const tables = getTables();
     const pending = ui.store.sessions.filter((s) => s.status === 'pending_verification');
     const verified = ui.store.sessions.filter((s) => s.status === 'verified');
-    const dueGuests = ui.store.customers.filter((c) => daysAway(c.lastVisitAt) >= 4);
 
     if (ui.staffTab === 'floor') {
       root.innerHTML = `
@@ -2523,54 +2522,42 @@
     }
 
     if (ui.staffTab === 'retention') {
+      const devices = ui.pushDevices || [];
       root.innerHTML = `
         <section class="container">
           <div class="card">
-            <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:flex-end;gap:16px;padding-bottom:18px;border-bottom:1px solid var(--border)">
-              <div style="flex:1;min-width:260px">
-                <p class="meta-label">4-Day Absence Rule · Automatic &amp; Manual Push</p>
-                <h2 class="font-display" style="margin:6px 0 12px;font-size:22px">Re-engage guests who haven't visited in 4+ days</h2>
-                <input id="retention-msg-input" class="input" value="${esc(ui.customRetentionMsg)}" />
-              </div>
-              <button type="button" id="run-auto-check-btn" class="btn-forest" style="width:auto">
-                Send Now to Due Guests (${dueGuests.length})
-              </button>
+            <div style="padding-bottom:18px;border-bottom:1px solid var(--border)">
+              <p class="meta-label">Phone notifications · send whenever you want</p>
+              <h2 class="font-display" style="margin:6px 0 12px;font-size:22px">Send an alert to your guests</h2>
+              <input id="retention-msg-input" class="input" maxlength="180" value="${esc(ui.customRetentionMsg)}" />
+              <button type="button" id="send-all-btn" class="btn-forest" style="margin-top:12px">Send Alert to All (${ui.store.customers.length})</button>
             </div>
 
             ${
               ui.retentionFeedback
-                ? `<p style="margin:14px 0 0;padding:12px 14px;border-radius:10px;background:var(--forest);color:#ffffff;font-size:12px;font-weight:600">${esc(ui.retentionFeedback)}</p>`
+                ? `<p style="margin:14px 0 0;padding:12px 14px;border-radius:10px;background:var(--forest);color:var(--on-primary,#fff);font-size:13px;font-weight:600">${esc(ui.retentionFeedback)}</p>`
                 : ''
             }
 
             <div style="overflow-x:auto;margin-top:16px">
               <table class="data-table">
                 <thead>
-                  <tr>
-                    <th>Guest</th>
-                    <th>Pass ID</th>
-                    <th>Points</th>
-                    <th>Days Away</th>
-                    <th>Actions</th>
-                  </tr>
+                  <tr><th>Guest</th><th>Pass ID</th><th>Points</th><th>Days Away</th><th>Actions</th></tr>
                 </thead>
                 <tbody>
                   ${ui.store.customers
-                    .map((c) => {
-                      const d = daysAway(c.lastVisitAt);
-                      return `
+                    .map(
+                      (c) => `
                         <tr>
-                          <td><strong>${esc(c.name)}</strong><br /><span class="font-mono meta-label">${esc(c.phone)}</span></td>
+                          <td><strong>${esc(c.name)}</strong><br /><span class="font-mono meta-label">${esc(c.phone)}</span><br />
+                            <span class="meta-label">${devices.includes(c.id) ? '🔔 Phone alerts ON' : '🔕 Phone alerts OFF'}</span></td>
                           <td class="font-mono">${esc(c.passCode)}</td>
                           <td class="font-mono"><strong>${c.points} pts</strong></td>
-                          <td class="font-mono" style="color:${d >= 4 ? 'var(--amber)' : 'var(--muted)'}">${d} days ${d >= 4 ? '· Due' : ''}</td>
-                          <td>
-                            <button type="button" class="btn-outline" style="height:32px;font-size:12px" data-sim-4d="${esc(c.id)}">Simulate +4d</button>
-                            <button type="button" class="btn-forest-sm" style="height:32px" data-send-alert="${esc(c.id)}">Send Alert</button>
-                          </td>
+                          <td class="font-mono">${daysAway(c.lastVisitAt)} days</td>
+                          <td><button type="button" class="btn-forest-sm" data-send-alert="${esc(c.id)}">Send Alert</button></td>
                         </tr>
-                      `;
-                    })
+                      `
+                    )
                     .join('')}
                 </tbody>
               </table>
@@ -2579,67 +2566,23 @@
         </section>
       `;
 
-      const msgInput = document.getElementById('retention-msg-input');
-      msgInput.addEventListener('input', () => {
-        ui.customRetentionMsg = msgInput.value;
+      document.getElementById('retention-msg-input').addEventListener('input', (e) => {
+        ui.customRetentionMsg = e.target.value;
       });
-
-      document.getElementById('run-auto-check-btn').onclick = () => {
-        const sentItems = [];
-        ui.store.customers.forEach((c) => {
-          const d = daysAway(c.lastVisitAt);
-          if (d >= 4) {
-            const notif = {
-              id: makeId('notif'),
-              customerId: c.id,
-              customerName: c.name,
-              title: ui.info.name,
-              message: ui.customRetentionMsg,
-              link: appUrl(`?r=${CTX.rid}&view=wallet`),
-              sentAt: new Date().toISOString(),
-            };
-            ui.store.notifications.unshift(notif);
-            c.lastNotifiedAt = notif.sentAt;
-            sentItems.push(notif);
-          }
-        });
-        ui.retentionFeedback = `Sent "${ui.customRetentionMsg}" to ${sentItems.length} inactive guests.`;
-        saveStore(ui.store, { type: 'notification:batch', items: sentItems });
-        render();
-        pushToPhones(sentItems);
-      };
-
-      document.querySelectorAll('[data-sim-4d]').forEach((btn) => {
-        btn.addEventListener('click', () => {
-          const c = ui.store.customers.find((x) => x.id === btn.getAttribute('data-sim-4d'));
-          if (!c) return;
-          c.lastVisitAt = daysAgoIso(4);
-          saveStore(ui.store);
-          render();
-        });
-      });
-
+      document.getElementById('send-all-btn').onclick = () => sendAlerts(ui.store.customers);
       document.querySelectorAll('[data-send-alert]').forEach((btn) => {
         btn.addEventListener('click', () => {
-          const c = ui.store.customers.find((x) => x.id === btn.getAttribute('data-send-alert'));
-          if (!c) return;
-          const notif = {
-            id: makeId('notif'),
-            customerId: c.id,
-            customerName: c.name,
-            title: ui.info.name,
-            message: ui.customRetentionMsg,
-            link: appUrl(`?r=${CTX.rid}&view=wallet`),
-            sentAt: new Date().toISOString(),
-          };
-          ui.store.notifications.unshift(notif);
-          c.lastNotifiedAt = notif.sentAt;
-          ui.retentionFeedback = `Sent "${ui.customRetentionMsg}" to ${c.name}.`;
-          saveStore(ui.store, { type: 'notification:sent', ...notif });
-          render();
-          pushToPhones([notif]);
+          sendAlerts(ui.store.customers.filter((c) => c.id === btn.getAttribute('data-send-alert')));
         });
       });
+
+      if (window.ORDER_NOW_PUSH) {
+        window.ORDER_NOW_PUSH.devices().then((ids) => {
+          if (String(ids) === String(devices)) return;
+          ui.pushDevices = ids;
+          if (ui.isStaffMode && ui.staffTab === 'retention') render();
+        }).catch((e) => console.warn('Devices:', e));
+      }
       return;
     }
 
@@ -3014,15 +2957,35 @@
     render();
   }
 
-  async function pushToPhones(items) {
-    if (!items.length) return;
+  async function sendAlerts(customers) {
+    const message = ui.customRetentionMsg.trim();
+    if (!message || !customers.length || ui.sending) return;
+    ui.sending = true;
+    const items = customers.map((c) => ({
+      id: makeId('notif'),
+      customerId: c.id,
+      customerName: c.name,
+      title: ui.info.name,
+      message,
+      link: appUrl(`?r=${CTX.rid}&view=wallet`),
+      sentAt: new Date().toISOString(),
+    }));
+    items.forEach((n, i) => {
+      ui.store.notifications.unshift(n);
+      customers[i].lastNotifiedAt = n.sentAt;
+    });
+    saveStore(ui.store);
+    ui.retentionFeedback = 'Sending...';
+    render();
     try {
-      const reachable = await window.ORDER_NOW_PUSH.queue(items);
-      ui.retentionFeedback = `Queued ${items.length} message(s). ${reachable} guest(s) have phone alerts on; they receive it within about a minute.`;
+      const r = await window.ORDER_NOW_PUSH.send(items, ui.info.staffCode);
+      ui.retentionFeedback = `Sent to ${r.sent} phone(s).`
+        + (r.noDevice ? ` ${r.noDevice} guest(s) have phone alerts OFF.` : '')
+        + (r.errors.length ? ` Error: ${r.errors[0]}` : '');
     } catch (e) {
-      console.warn('Push queue:', e);
-      ui.retentionFeedback = 'Could not queue the phone notification. Check the connection and try again.';
+      ui.retentionFeedback = `Not sent: ${e.message}`;
     }
+    ui.sending = false;
     render();
   }
 

@@ -22,6 +22,9 @@ const FIREBASE_CONFIG = {
 const VAPID_KEY = 'BOxomnT05ozRK2yTq7PuFp5swkY-xJCCKlSPGcW4pvSesbsR5tmTpOO12qVFViA36I61p0hFJVbmjEu69yd4yOk';
 // ======================================================================
 
+// !!! حط هنا رابط الـ Worker متاعك من Cloudflare (مثال: https://xxxx.yyyy.workers.dev)
+const WORKER_URL = 'https://delicate-river-ec95.fedybouaziz10.workers.dev';
+
 const MESSAGING_URL = 'https://www.gstatic.com/firebasejs/10.14.1/firebase-messaging.js';
 const rawSet = Storage.prototype.setItem;
 
@@ -277,20 +280,45 @@ async function main() {
 
   window.ORDER_NOW_PUSH = {
     configured: PUSH_READY,
-    // يحط المساج في الصف، والـ Worker (Cloudflare) يبعثو للتليفون
-    async queue(items) {
-      let reachable = 0;
-      await Promise.all(items.map(async (n) => {
-        const token = await get(ref(db, `stores/${rid}/pushTokens/${n.customerId}`));
-        if (!token.exists()) return;
-        reachable += 1;
-        await set(ref(db, `directory/pushQueue/${n.id}`), {
-          rid, customerId: n.customerId, title: n.title, body: n.message, link: n.link,
-        });
-      }));
-      return reachable;
+    lastError: '',
+    // الكليونات اللي مفعّلين النوتيفيكاسيون
+    async devices() {
+      const snap = await get(ref(db, `stores/${rid}/pushTokens`));
+      return Object.keys(snap.val() || {});
+    },
+    // يبعث توّا عن طريق الـ Worker ويرجع النتيجة
+    async send(items, staffCode) {
+      if (!WORKER_URL) throw new Error('WORKER_URL is empty in firebase-sync.js (Cloudflare Worker not set up).');
+      const total = { sent: 0, noDevice: 0, errors: [] };
+      for (let i = 0; i < items.length; i += 40) {
+        let res;
+        try {
+          res = await fetch(WORKER_URL, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ rid, staffCode, items: items.slice(i, i + 40) }),
+          });
+        } catch {
+          throw new Error('Cannot reach the Worker. Check WORKER_URL.');
+        }
+        const r = await res.json().catch(() => null);
+        if (!res.ok || !r) throw new Error((r && r.error) || `Worker error ${res.status}`);
+        total.sent += r.sent;
+        total.noDevice += r.noDevice;
+        total.errors.push(...r.errors);
+      }
+      return total;
     },
     async enable(customerId) {
+      try {
+        this.lastError = '';
+        return await this.register(customerId);
+      } catch (e) {
+        this.lastError = e.message;
+        throw e;
+      }
+    },
+    async register(customerId) {
       if (!PUSH_READY || isPlatform || !customerId) return 'not-configured';
       if (!('serviceWorker' in navigator) || !('Notification' in window)) return 'unsupported';
       if (Notification.permission !== 'granted') return 'denied';
@@ -307,7 +335,8 @@ async function main() {
         onMessage(messaging, (payload) => {
           const n = payload.data || {};
           reg.showNotification(n.title || 'Order Now', {
-            body: n.body || '', tag: n.tag, icon: './images/icon-192.png', data: { link: n.link },
+            body: n.body || '', tag: n.tag, data: { link: n.link },
+            icon: JSON.parse(localStorage.getItem(ctx.infoKey) || '{}').logo || './images/icon-192.png',
           });
         });
       }
